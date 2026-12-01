@@ -1,5 +1,6 @@
 package com.app.videoeditor.ui
 
+import android.graphics.Paint as NativePaint
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,11 +29,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -60,13 +68,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.app.videoeditor.AudioTrack
 import com.app.videoeditor.Clip
 import com.app.videoeditor.EditorViewModel
+import com.app.videoeditor.PipClip
+import com.app.videoeditor.TextLayer
 import com.app.videoeditor.Tool
 import com.app.videoeditor.TransitionType
 import com.app.videoeditor.fmt
 import com.app.videoeditor.ui.theme.StudioAccentAmber
 import com.app.videoeditor.ui.theme.StudioAudioEmerald
+import com.app.videoeditor.ui.theme.StudioBg
 import com.app.videoeditor.ui.theme.StudioBorder
 import com.app.videoeditor.ui.theme.StudioPipCoral
 import com.app.videoeditor.ui.theme.StudioPrimary
@@ -78,12 +90,12 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Multi-track magnetic timeline:
- * - Time ruler with second ticks
- * - Main video/photo track (drag reorder, trim handles, transition badges, group badges, keyframes)
- * - PiP overlay track lanes (offset-accurate, color-coded coral)
- * - Text & Caption lanes (indigo)
- * - Audio Studio waveform lanes (emerald)
+ * Flagship CapCut-style multi-track magnetic timeline:
+ * - Timecode ruler with formatted MM:SS labels, major/minor ticks, and live tenth-second playhead pill
+ * - Main video & photo filmstrip track (repeating frame tiles, embedded audio waveform, transition junctions between clips, mute-all track pill, frame-accurate trim handles, keyframe diamonds)
+ * - Direct-manipulation PiP overlay lanes (thumbnail, embedded PiP audio waveform, drag-to-shift offsetMs with magnetic snapping, left/right trim handles, layer/mute badges)
+ * - Direct-manipulation Text & Caption lanes (drag-to-shift & left/right duration handles)
+ * - Direct-manipulation Audio Studio waveform lanes (drag-to-shift offsetMs with magnetic snapping, fade/ducking badges)
  */
 @Composable
 fun TimelineView(
@@ -92,6 +104,7 @@ fun TimelineView(
     dpPerSec: Float,
     tick: () -> Unit,
     onAdd: () -> Unit,
+    onAddPip: () -> Unit = {},
     openTool: (Tool) -> Unit
 ) {
     val density = LocalDensity.current
@@ -99,10 +112,14 @@ fun TimelineView(
     var expected by remember { mutableIntStateOf(-1) }
     var trimming by remember { mutableStateOf(false) }
 
-    val widths = vm.clips.map { maxOf((it.outputMs / 1000f) * dpPerSec, 56f) }
+    val junctionWidthDp = 18f
+    val widths = vm.clips.map { maxOf((it.outputMs / 1000f) * dpPerSec, 60f) }
     val starts = ArrayList<Float>().also { l ->
         var x = 0f
-        widths.forEach { w -> l.add(x); x += w + 4f }
+        widths.forEachIndexed { idx, w ->
+            l.add(x)
+            x += w + if (idx < widths.lastIndex) junctionWidthDp else 4f
+        }
     }
     val totalDp = if (widths.isEmpty()) 0f else starts.last() + widths.last()
 
@@ -136,6 +153,8 @@ fun TimelineView(
         }
     }
 
+    val currentTimelineMs = vm.currentProjectCursorMs()
+
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
@@ -143,23 +162,68 @@ fun TimelineView(
             .border(0.5.dp, StudioBorder)
     ) {
         val half = maxWidth / 2
-        Box(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(vertical = 6.dp)) {
-            Column(Modifier.padding(start = half, end = half), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                // Time ruler ticks
-                val totalSec = ((vm.totalMs / 1000L) + 2L).coerceAtLeast(4L).toInt()
+        val allMainMuted = vm.clips.isNotEmpty() && vm.clips.all { it.isImage || it.muted }
+
+        Box(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(vertical = 8.dp)) {
+            Column(Modifier.padding(start = half, end = half), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // 0. CapCut Time Ruler with MM:SS labels & sub-second ticks
+                val totalSec = ((vm.totalMs / 1000L) + 3L).coerceAtLeast(5L).toInt()
                 val rulerWidthDp = maxOf(totalDp, totalSec * dpPerSec)
                 TimeRuler(rulerWidthDp.dp, dpPerSec, totalSec)
 
-                // 1. Main video & photo track
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                // 1. Main Video & Photo Filmstrip Track (with Transition Junctions + Add button)
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     vm.clips.forEachIndexed { i, c ->
                         key(c.id) {
-                            ClipTile(vm, c, widths[i].dp, dpPerSec, tick) { trimming = it }
+                            ClipTile(
+                                vm = vm,
+                                c = c,
+                                w = widths[i].dp,
+                                dpPerSec = dpPerSec,
+                                tick = tick,
+                                onTrimming = { trimming = it }
+                            )
+                        }
+                        if (i < vm.clips.lastIndex) {
+                            val hasTr = c.transitionType != TransitionType.None && c.transitionMs > 0L
+                            Box(
+                                Modifier
+                                    .width(junctionWidthDp.dp)
+                                    .height(58.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(16.dp, 24.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (hasTr) StudioAccentAmber else StudioSurfaceElevated)
+                                        .border(
+                                            0.8.dp,
+                                            if (hasTr) Color.White else StudioBorder,
+                                            RoundedCornerShape(4.dp)
+                                        )
+                                        .clickable {
+                                            tick()
+                                            vm.selectedId = c.id
+                                            openTool(Tool.Transition)
+                                        }
+                                        .testTag("transition_junction_$i"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.SwapHoriz,
+                                        contentDescription = "Clip transition",
+                                        tint = if (hasTr) Color.Black else StudioTextSecondary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
                         }
                     }
+                    Spacer(Modifier.width(4.dp))
                     Box(
                         Modifier
-                            .size(48.dp, 58.dp)
+                            .size(44.dp, 58.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(StudioSurfaceElevated)
                             .border(1.dp, StudioBorder, RoundedCornerShape(8.dp))
@@ -171,116 +235,152 @@ fun TimelineView(
                     }
                 }
 
-                // 2. Picture-in-Picture overlay lanes
+                // 2. Direct-Manipulation Picture-in-Picture (PiP) Overlay Lanes (Video + Audio Waveforms + Trim + Drag)
                 if (vm.pipClips.isNotEmpty()) {
                     vm.pipClips.sortedByDescending { it.zIndex }.forEach { pip ->
-                        val isSel = pip.id == vm.selectedPipId
-                        val x = (pip.offsetMs / 1000f) * dpPerSec
-                        val w = maxOf((pip.outputMs / 1000f) * dpPerSec, 52f)
-                        Box(
-                            Modifier
-                                .width(maxOf(totalDp, x + w).dp)
-                                .height(26.dp)
-                        ) {
-                            Row(
-                                Modifier
-                                    .offset(x = x.dp)
-                                    .width(w.dp)
-                                    .height(26.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isSel) StudioPipCoral else StudioPipCoral.copy(alpha = 0.72f))
-                                    .border(
-                                        if (isSel) 1.5.dp else 0.5.dp,
-                                        if (isSel) Color.White else StudioPipCoral,
-                                        RoundedCornerShape(6.dp)
-                                    )
-                                    .clickable {
-                                        vm.selectedPipId = pip.id
-                                        openTool(Tool.Pip)
-                                    }
-                                    .padding(horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
-                                Text(
-                                    "L${pip.zIndex} ${pip.label}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            }
+                        key(pip.id) {
+                            PipTimelineBar(
+                                vm = vm,
+                                pip = pip,
+                                totalDp = totalDp,
+                                dpPerSec = dpPerSec,
+                                tick = tick,
+                                onTrimming = { trimming = it },
+                                openPipTool = { openTool(Tool.Pip) }
+                            )
                         }
+                    }
+                } else if (vm.clips.isNotEmpty()) {
+                    // Subtle CapCut-style "+ Add PiP Overlay" ghost lane prompt
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StudioSurfaceElevated.copy(alpha = 0.55f))
+                            .border(0.5.dp, StudioPipCoral.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                            .clickable {
+                                tick()
+                                if (onAddPip != {}) onAddPip() else openTool(Tool.Pip)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("timeline_ghost_add_pip"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.PictureInPictureAlt,
+                            contentDescription = "Add PiP track",
+                            tint = StudioPipCoral,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            "+ Add PiP Video / Photo Overlay Track",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioPipCoral
+                        )
                     }
                 }
 
-                // 3. Text & Caption track
+                // 3. Direct-Manipulation Text & Caption Track Lanes
                 if (vm.clips.any { it.layers.isNotEmpty() }) {
                     val rows = vm.clips.maxOf { minOf(it.layers.size, 3) }.coerceAtLeast(1)
-                    Box(Modifier.width(totalDp.dp).height((rows * 24).dp)) {
+                    Box(Modifier.width(maxOf(totalDp, 120f).dp).height((rows * 26).dp)) {
                         vm.clips.forEachIndexed { i, c ->
                             c.layers.forEachIndexed { li, l ->
-                                val x = starts[i] + widths[i] * l.startFrac
-                                val w = maxOf(widths[i] * (l.endFrac - l.startFrac), 36f)
-                                Row(
-                                    Modifier
-                                        .offset(x = x.dp, y = ((li % 3) * 24).dp)
-                                        .width(w.dp)
-                                        .height(22.dp)
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(StudioTextIndigo)
-                                        .clickable {
-                                            vm.selectedId = c.id
-                                            vm.selectedLayerId = l.id
-                                            openTool(Tool.Text)
-                                        }
-                                        .padding(horizontal = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
-                                    Text(l.text.take(14), fontSize = 10.sp, maxLines = 1, color = Color.White)
+                                key(l.id) {
+                                    TextTimelineBar(
+                                        vm = vm,
+                                        clip = c,
+                                        layer = l,
+                                        clipStartDp = starts[i],
+                                        clipWidthDp = widths[i],
+                                        rowIdx = li % 3,
+                                        onTrimming = { trimming = it },
+                                        openTextTool = { openTool(Tool.Text) }
+                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                // 4. Audio Studio waveform lanes
+                // 4. Direct-Manipulation Audio Studio Waveform Lanes
                 vm.audioTracks.forEach { t ->
-                    val wave = vm.waves[t.uri.toString()]
-                    val x = minOf(t.offsetMs / 1000f * dpPerSec, maxOf(totalDp - 40f, 0f))
-                    val left = maxOf(totalDp - x, 48f)
-                    val len = if (wave != null && wave.isNotEmpty()) (wave.size * 0.1f - t.trimStartMs / 1000f) * dpPerSec else left
-                    val w = maxOf(if (t.loop && t.offsetMs == 0L) left else minOf(len, left), 48f)
-                    Box(
-                        Modifier
-                            .offset(x = x.dp)
-                            .width(w.dp)
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (t.isVoiceover) Color(0xFF1A7F7D) else StudioAudioEmerald)
-                            .clickable { openTool(Tool.Audio) },
-                        contentAlignment = Alignment.CenterStart
-                    ) {
-                        WaveBars(wave, t.trimStartMs, t.trimStartMs + (w / dpPerSec * 1000f).toLong(), Color(0x99FFFFFF), Modifier.fillMaxSize())
-                        Row(
-                            Modifier.padding(horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
-                            Text(t.name.take(22), style = MaterialTheme.typography.labelSmall, maxLines = 1, color = Color.White)
-                        }
+                    key(t.id) {
+                        AudioTimelineBar(
+                            vm = vm,
+                            track = t,
+                            totalDp = totalDp,
+                            dpPerSec = dpPerSec,
+                            tick = tick,
+                            onTrimming = { trimming = it },
+                            openAudioTool = { openTool(Tool.Audio) }
+                        )
                     }
                 }
             }
         }
 
-        // Fixed center playhead with amber diamond cap
+        // Left floating CapCut Track Header Gutter (Mute Main Track Audio + Track Count Badges)
+        if (vm.clips.isNotEmpty()) {
+            Column(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 6.dp, top = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xE610131C))
+                        .border(0.8.dp, if (allMainMuted) StudioPipCoral else StudioBorder, RoundedCornerShape(8.dp))
+                        .clickable {
+                            tick()
+                            vm.toggleMuteAllMainClips()
+                        }
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                        .testTag("timeline_mute_main_track_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        if (allMainMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        contentDescription = if (allMainMuted) "Unmute main track" else "Mute main track",
+                        tint = if (allMainMuted) StudioPipCoral else Color.White,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        if (allMainMuted) "Muted" else "Clip",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (allMainMuted) StudioPipCoral else Color.White
+                    )
+                }
+            }
+        }
+
+        // Fixed Center CapCut Playhead Needle with Live Tenth-Second Timecode Pill
         Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopCenter) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxHeight()) {
-                Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(Color.White))
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(StudioPrimary)
+                        .border(0.5.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                ) {
+                    val secTenths = String.format(
+                        Locale.US,
+                        "%d:%04.1f",
+                        (currentTimelineMs / 60000L).coerceAtLeast(0L),
+                        ((currentTimelineMs % 60000L).coerceAtLeast(0L)) / 1000f
+                    )
+                    Text(
+                        secTenths,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
                 Box(Modifier.width(2.dp).fillMaxHeight().background(Color.White))
             }
         }
@@ -289,21 +389,51 @@ fun TimelineView(
 
 @Composable
 private fun TimeRuler(widthDp: Dp, dpPerSec: Float, totalSec: Int) {
-    Canvas(Modifier.width(widthDp).height(14.dp)) {
+    val labelPaint = remember {
+        NativePaint(NativePaint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(190, 155, 163, 184)
+            textSize = 23f
+            isFakeBoldText = true
+        }
+    }
+    Canvas(Modifier.width(widthDp).height(18.dp)) {
         val stepSec = when {
             dpPerSec < 22f -> 5
             dpPerSec < 45f -> 2
             else -> 1
         }
-        for (s in 0..totalSec step stepSec) {
+        for (s in 0..totalSec) {
             val x = (s * dpPerSec).dp.toPx()
             if (x > size.width) break
-            drawLine(
-                color = StudioTextSecondary.copy(alpha = 0.55f),
-                start = Offset(x, size.height * 0.3f),
-                end = Offset(x, size.height),
-                strokeWidth = 1.5f
-            )
+            val isMajor = s % stepSec == 0
+            if (isMajor) {
+                drawLine(
+                    color = StudioTextSecondary.copy(alpha = 0.75f),
+                    start = Offset(x, size.height * 0.48f),
+                    end = Offset(x, size.height),
+                    strokeWidth = 2f
+                )
+                val label = String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+                drawContext.canvas.nativeCanvas.drawText(label, x + 4f, size.height * 0.72f, labelPaint)
+            } else if (dpPerSec >= 35f) {
+                drawLine(
+                    color = StudioTextSecondary.copy(alpha = 0.35f),
+                    start = Offset(x, size.height * 0.72f),
+                    end = Offset(x, size.height),
+                    strokeWidth = 1.2f
+                )
+            }
+            if (dpPerSec >= 55f) {
+                val halfX = ((s + 0.5f) * dpPerSec).dp.toPx()
+                if (halfX <= size.width) {
+                    drawLine(
+                        color = StudioTextSecondary.copy(alpha = 0.25f),
+                        start = Offset(halfX, size.height * 0.78f),
+                        end = Offset(halfX, size.height),
+                        strokeWidth = 1f
+                    )
+                }
+            }
         }
     }
 }
@@ -332,8 +462,12 @@ private fun ClipTile(
             )
             .pointerInput(c.id, sel, c.trimmedMs) {
                 detectTapGestures { off ->
-                    if (!sel) { vm.selectedId = c.id; vm.stopPlayAll() }
-                    else if (!c.isImage) vm.scrubTo(c, ((off.x / size.width) * c.trimmedMs).toLong())
+                    if (!sel) {
+                        vm.selectedId = c.id
+                        vm.stopPlayAll()
+                    } else if (!c.isImage) {
+                        vm.scrubTo(c, ((off.x / size.width) * c.trimmedMs).toLong())
+                    }
                 }
             }
             .pointerInput(c.id) {
@@ -351,16 +485,42 @@ private fun ClipTile(
                 )
             }
     ) {
-        vm.thumbs[c.id]?.let {
-            Image(it.asImageBitmap(), contentDescription = "Clip thumbnail", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        // Multi-thumbnail CapCut filmstrip across the clip width
+        vm.thumbs[c.id]?.let { bmp ->
+            val tileCount = (w.value / 42f).toInt().coerceIn(1, 18)
+            Row(Modifier.fillMaxSize()) {
+                repeat(tileCount) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Clip filmstrip frame",
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+            }
         }
+        // Bottom audio waveform strip inside the video clip
         if (!c.isImage && !c.muted) {
-            WaveBars(vm.waves[c.uri.toString()], c.startMs, c.endMs, Color(0xBBFFFFFF), Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(18.dp))
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(17.dp)
+                    .background(Color(0x6606070B))
+            ) {
+                WaveBars(
+                    peaks = vm.waves[c.uri.toString()],
+                    startMs = c.startMs,
+                    endMs = c.endMs,
+                    color = Color(0xCC70E4B8),
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
-        // Top badges (group / transition)
+        // Top badges (group / LUT / filter)
         Row(
-            Modifier.align(Alignment.TopStart).padding(3.dp),
+            Modifier.align(Alignment.TopStart).padding(start = if (sel) 20.dp else 4.dp, top = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             if (c.groupId != null) {
@@ -368,9 +528,9 @@ private fun ClipTile(
                     Icon(Icons.Rounded.Link, contentDescription = "Grouped clip", tint = Color.White, modifier = Modifier.size(10.dp))
                 }
             }
-            if (c.transitionType != TransitionType.None && c.transitionMs > 0L) {
-                Box(Modifier.background(Color(0xCCFFB84D), RoundedCornerShape(4.dp)).padding(horizontal = 3.dp, vertical = 1.dp)) {
-                    Text(c.transitionType.label.take(4), fontSize = 8.sp, color = Color.Black, fontWeight = FontWeight.Bold)
+            if (c.lutName != null) {
+                Box(Modifier.background(Color(0xCC7B61FF), RoundedCornerShape(4.dp)).padding(horizontal = 3.dp, vertical = 1.dp)) {
+                    Text("LUT", fontSize = 8.sp, color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -379,13 +539,14 @@ private fun ClipTile(
         Row(
             Modifier
                 .align(Alignment.BottomEnd)
-                .background(Color(0xB3090A0F), RoundedCornerShape(topStart = 5.dp))
+                .padding(end = if (sel) 19.dp else 2.dp, bottom = 2.dp)
+                .background(Color(0xCC090A0F), RoundedCornerShape(4.dp))
                 .padding(horizontal = 4.dp, vertical = 1.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (c.muted) Icon(Icons.Rounded.VolumeOff, contentDescription = "Muted", tint = Color.White, modifier = Modifier.size(10.dp))
-            if (c.speed != 1f) Text(String.format(Locale.US, "%.1fx", c.speed), fontSize = 9.sp, color = StudioAccentAmber)
+            if (c.muted) Icon(Icons.Rounded.VolumeOff, contentDescription = "Muted", tint = StudioPipCoral, modifier = Modifier.size(10.dp))
+            if (c.speed != 1f) Text(String.format(Locale.US, "%.1fx", c.speed), fontSize = 9.sp, color = StudioAccentAmber, fontWeight = FontWeight.Bold)
             Text(fmt(c.outputMs), style = MaterialTheme.typography.labelSmall, color = Color.White)
         }
 
@@ -440,6 +601,346 @@ private fun ClipTile(
                     },
                 contentAlignment = Alignment.Center
             ) { Box(Modifier.width(2.dp).height(18.dp).background(Color.White, RoundedCornerShape(1.dp))) }
+        }
+    }
+}
+
+/**
+ * Interactive CapCut-style Picture-in-Picture timeline bar:
+ * - Shows PiP thumbnail filmstrip + layer badge (L1..L4) + label + audio waveform (for unmuted video PiPs)
+ * - Supports horizontal drag to reposition [PipClip.offsetMs] with magnetic timeline snapping
+ * - Supports left and right trim handles when selected to trim [PipClip.startMs] and [PipClip.endMs]
+ */
+@Composable
+private fun PipTimelineBar(
+    vm: EditorViewModel,
+    pip: PipClip,
+    totalDp: Float,
+    dpPerSec: Float,
+    tick: () -> Unit,
+    onTrimming: (Boolean) -> Unit,
+    openPipTool: () -> Unit
+) {
+    val isSel = pip.id == vm.selectedPipId
+    val xDp = (pip.offsetMs / 1000f) * dpPerSec
+    val wDp = maxOf((pip.outputMs / 1000f) * dpPerSec, 64f)
+    var dragAccumMs by remember(pip.id) { mutableFloatStateOf(0f) }
+
+    Box(
+        Modifier
+            .width(maxOf(totalDp, xDp + wDp + 24f).dp)
+            .height(34.dp)
+    ) {
+        Box(
+            Modifier
+                .offset(x = xDp.dp)
+                .width(wDp.dp)
+                .height(34.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(if (isSel) Color(0xFF3E1929) else Color(0xFF2B1420))
+                .border(
+                    BorderStroke(if (isSel) 1.8.dp else 0.8.dp, if (isSel) Color.White else StudioPipCoral),
+                    RoundedCornerShape(7.dp)
+                )
+                .clickable {
+                    vm.selectedPipId = pip.id
+                    vm.applyPipPreview(pip)
+                    openPipTool()
+                }
+                .pointerInput(pip.id, dpPerSec, vm.totalMs) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            dragAccumMs = pip.offsetMs.toFloat()
+                            vm.selectedPipId = pip.id
+                            onTrimming(true)
+                        },
+                        onDragEnd = { onTrimming(false) },
+                        onDragCancel = { onTrimming(false) }
+                    ) { change, dx ->
+                        change.consume()
+                        val deltaMs = (dx / density / dpPerSec) * 1000f
+                        dragAccumMs = (dragAccumMs + deltaMs).coerceIn(0f, (vm.totalMs - 300L).coerceAtLeast(0L).toFloat())
+                        val snapped = vm.snapTimelineMs(dragAccumMs.toLong(), thresholdMs = 180L)
+                        if (snapped != pip.offsetMs) {
+                            if (abs(snapped - dragAccumMs.toLong()) > 10L) tick()
+                            vm.updatePip(pip.id) { it.copy(offsetMs = snapped) }
+                        }
+                    }
+                }
+                .testTag("pip_timeline_bar_${pip.id}")
+        ) {
+            // Subtle thumbnail strip background
+            vm.pipThumbs[pip.id]?.let { bmp ->
+                val count = (wDp / 36f).toInt().coerceIn(1, 12)
+                Row(Modifier.fillMaxSize().alpha(0.38f)) {
+                    repeat(count) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                }
+            }
+
+            // Embedded PiP audio waveform along bottom edge when PiP is an unmuted video
+            if (!pip.isImage && !pip.muted) {
+                WaveBars(
+                    peaks = vm.waves[pip.uri.toString()],
+                    startMs = pip.startMs,
+                    endMs = pip.endMs,
+                    color = StudioPipCoral.copy(alpha = 0.85f),
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(12.dp)
+                )
+            }
+
+            // Left label & audio status row
+            Row(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = if (isSel) 18.dp else 6.dp, end = if (isSel) 18.dp else 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    Modifier
+                        .background(StudioPipCoral, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("PiP L${pip.zIndex}", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                }
+                Text(
+                    pip.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    maxLines = 1
+                )
+                if (!pip.isImage) {
+                    Icon(
+                        if (pip.muted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        contentDescription = if (pip.muted) "PiP audio muted" else "PiP audio active",
+                        tint = if (pip.muted) StudioTextSecondary else Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    fmt(pip.outputMs),
+                    fontSize = 9.sp,
+                    color = Color.White.copy(alpha = 0.85f)
+                )
+            }
+
+            // Keyframe diamonds on PiP track
+            pip.keyframes.forEach { k ->
+                Box(
+                    Modifier
+                        .offset(x = (wDp * k.t).dp - 3.dp, y = 2.dp)
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
+                        .background(StudioAccentAmber)
+                )
+            }
+
+            if (isSel) {
+                // Left trim handle for PiP
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .width(14.dp)
+                        .fillMaxHeight()
+                        .background(StudioPipCoral, RoundedCornerShape(topStart = 7.dp, bottomStart = 7.dp))
+                        .pointerInput(pip.id, pip.speed, dpPerSec) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { onTrimming(true) },
+                                onDragEnd = { onTrimming(false) },
+                                onDragCancel = { onTrimming(false) }
+                            ) { change, dx ->
+                                change.consume()
+                                val dMs = (dx / density / dpPerSec * 1000f * pip.speed).toLong()
+                                vm.updatePip(pip.id) {
+                                    val newStart = (it.startMs + dMs).coerceIn(0L, it.endMs - 300L)
+                                    it.copy(startMs = newStart)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(Modifier.width(2.dp).height(12.dp).background(Color.White, RoundedCornerShape(1.dp)))
+                }
+
+                // Right trim handle for PiP
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(14.dp)
+                        .fillMaxHeight()
+                        .background(StudioPipCoral, RoundedCornerShape(topEnd = 7.dp, bottomEnd = 7.dp))
+                        .pointerInput(pip.id, pip.speed, dpPerSec) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { onTrimming(true) },
+                                onDragEnd = { onTrimming(false) },
+                                onDragCancel = { onTrimming(false) }
+                            ) { change, dx ->
+                                change.consume()
+                                val dMs = (dx / density / dpPerSec * 1000f * pip.speed).toLong()
+                                val maxDur = if (pip.isImage) 30_000L else pip.durationMs
+                                vm.updatePip(pip.id) {
+                                    val newEnd = (it.endMs + dMs).coerceIn(it.startMs + 300L, maxDur)
+                                    it.copy(endMs = newEnd)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(Modifier.width(2.dp).height(12.dp).background(Color.White, RoundedCornerShape(1.dp)))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextTimelineBar(
+    vm: EditorViewModel,
+    clip: Clip,
+    layer: TextLayer,
+    clipStartDp: Float,
+    clipWidthDp: Float,
+    rowIdx: Int,
+    onTrimming: (Boolean) -> Unit,
+    openTextTool: () -> Unit
+) {
+    val isSel = layer.id == vm.selectedLayerId && clip.id == vm.selectedId
+    val xDp = clipStartDp + clipWidthDp * layer.startFrac
+    val wDp = maxOf(clipWidthDp * (layer.endFrac - layer.startFrac), 44f)
+
+    Box(
+        Modifier
+            .offset(x = xDp.dp, y = (rowIdx * 26).dp)
+            .width(wDp.dp)
+            .height(23.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .background(if (isSel) StudioTextIndigo else StudioTextIndigo.copy(alpha = 0.78f))
+            .border(
+                if (isSel) 1.5.dp else 0.5.dp,
+                if (isSel) Color.White else StudioTextIndigo,
+                RoundedCornerShape(5.dp)
+            )
+            .clickable {
+                vm.selectedId = clip.id
+                vm.selectedLayerId = layer.id
+                openTextTool()
+            }
+            .pointerInput(layer.id, clipWidthDp) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        vm.selectedId = clip.id
+                        vm.selectedLayerId = layer.id
+                        onTrimming(true)
+                    },
+                    onDragEnd = { onTrimming(false) },
+                    onDragCancel = { onTrimming(false) }
+                ) { change, dx ->
+                    change.consume()
+                    val dFrac = (dx / density) / clipWidthDp.coerceAtLeast(1f)
+                    val span = (layer.endFrac - layer.startFrac).coerceIn(0.08f, 1f)
+                    val newStart = (layer.startFrac + dFrac).coerceIn(0f, 1f - span)
+                    vm.updateLayer(layer.id) { it.copy(startFrac = newStart, endFrac = (newStart + span).coerceAtMost(1f)) }
+                }
+            }
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+            Text(layer.text.take(18), fontSize = 10.sp, maxLines = 1, color = Color.White, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun AudioTimelineBar(
+    vm: EditorViewModel,
+    track: AudioTrack,
+    totalDp: Float,
+    dpPerSec: Float,
+    tick: () -> Unit,
+    onTrimming: (Boolean) -> Unit,
+    openAudioTool: () -> Unit
+) {
+    val wave = vm.waves[track.uri.toString()]
+    val xDp = minOf(track.offsetMs / 1000f * dpPerSec, maxOf(totalDp - 40f, 0f))
+    val left = maxOf(totalDp - xDp, 56f)
+    val len = if (wave != null && wave.isNotEmpty()) (wave.size * 0.1f - track.trimStartMs / 1000f) * dpPerSec else left
+    val wDp = maxOf(if (track.loop && track.offsetMs == 0L) left else minOf(len, left), 56f)
+    var dragAccumMs by remember(track.id) { mutableFloatStateOf(0f) }
+
+    Box(
+        Modifier
+            .width(maxOf(totalDp, xDp + wDp + 16f).dp)
+            .height(30.dp)
+    ) {
+        Box(
+            Modifier
+                .offset(x = xDp.dp)
+                .width(wDp.dp)
+                .height(30.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (track.isVoiceover) Color(0xFF165B5A) else Color(0xFF144B39))
+                .border(0.8.dp, StudioAudioEmerald, RoundedCornerShape(6.dp))
+                .clickable { openAudioTool() }
+                .pointerInput(track.id, dpPerSec, vm.totalMs) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            dragAccumMs = track.offsetMs.toFloat()
+                            onTrimming(true)
+                        },
+                        onDragEnd = { onTrimming(false) },
+                        onDragCancel = { onTrimming(false) }
+                    ) { change, dx ->
+                        change.consume()
+                        val deltaMs = (dx / density / dpPerSec) * 1000f
+                        dragAccumMs = (dragAccumMs + deltaMs).coerceIn(0f, (vm.totalMs - 300L).coerceAtLeast(0L).toFloat())
+                        val snapped = vm.snapTimelineMs(dragAccumMs.toLong(), thresholdMs = 180L)
+                        if (snapped != track.offsetMs) {
+                            if (abs(snapped - dragAccumMs.toLong()) > 10L) tick()
+                            vm.updateAudio(track.id) { it.copy(offsetMs = snapped) }
+                        }
+                    }
+                }
+                .testTag("audio_timeline_bar_${track.id}"),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            WaveBars(
+                peaks = wave,
+                startMs = track.trimStartMs,
+                endMs = track.trimStartMs + (wDp / dpPerSec * 1000f).toLong(),
+                color = StudioAudioEmerald.copy(alpha = 0.85f),
+                modifier = Modifier.fillMaxSize()
+            )
+            Row(
+                Modifier.padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    if (track.isVoiceover) Icons.Rounded.Mic else Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(track.name.take(20), style = MaterialTheme.typography.labelSmall, maxLines = 1, color = Color.White)
+                if (track.duckingAmount > 0.05f || track.voiceEnhance || track.noiseReduction > 0.05f) {
+                    Icon(Icons.Rounded.GraphicEq, contentDescription = "DSP active", tint = StudioAccentAmber, modifier = Modifier.size(11.dp))
+                }
+                Spacer(Modifier.weight(1f))
+                Text("${(track.volume * 100).toInt()}%", fontSize = 9.sp, color = Color.White.copy(alpha = 0.85f))
+            }
         }
     }
 }

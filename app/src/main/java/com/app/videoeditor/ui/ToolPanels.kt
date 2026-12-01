@@ -20,8 +20,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
@@ -62,6 +64,7 @@ import com.app.videoeditor.MaskShape
 import com.app.videoeditor.TextAnim
 import com.app.videoeditor.fmt
 import com.app.videoeditor.ui.theme.StudioAccentAmber
+import com.app.videoeditor.ui.theme.StudioAudioEmerald
 import com.app.videoeditor.ui.theme.StudioBorder
 import com.app.videoeditor.ui.theme.StudioDanger
 import com.app.videoeditor.ui.theme.StudioPipCoral
@@ -126,7 +129,7 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
     if (pip == null) {
         Spacer(Modifier.height(6.dp))
         Text(
-            "Add up to 4 PiP video or photo overlays. Drag directly on the canvas to position — PiP layers are composited into the exported MP4 with borders, shadows, rounded corners, and keyframes.",
+            "Add up to 4 PiP video or photo overlays. Drag directly on the canvas to position — PiP layers are composited into the exported MP4 with synchronized audio, borders, shadows, rounded corners, and keyframes.",
             style = MaterialTheme.typography.bodySmall,
             color = StudioTextSecondary
         )
@@ -138,6 +141,20 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
 
     Spacer(Modifier.height(6.dp))
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (!pip.isImage) {
+            AssistChip(
+                onClick = { vm.splitPipAtPlayhead() },
+                label = { Text("Split PiP") },
+                leadingIcon = { Icon(Icons.Rounded.ContentCut, null, Modifier.size(14.dp), tint = StudioPipCoral) },
+                modifier = Modifier.testTag("pip_split_button")
+            )
+            AssistChip(
+                onClick = { vm.extractAudioFromSelectedPip() },
+                label = { Text("Extract Audio") },
+                leadingIcon = { Icon(Icons.Rounded.Audiotrack, null, Modifier.size(14.dp), tint = StudioAudioEmerald) },
+                modifier = Modifier.testTag("pip_extract_audio_button")
+            )
+        }
         AssistChip(onClick = { vm.reorderPipLayer(pid, true) }, label = { Text("Front") }, leadingIcon = { Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(16.dp)) })
         AssistChip(onClick = { vm.reorderPipLayer(pid, false) }, label = { Text("Back") }, leadingIcon = { Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp)) })
         AssistChip(onClick = { vm.duplicatePip(pid) }, label = { Text("Duplicate") }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(14.dp)) })

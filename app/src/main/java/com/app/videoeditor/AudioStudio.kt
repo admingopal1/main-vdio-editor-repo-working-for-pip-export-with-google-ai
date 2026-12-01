@@ -44,7 +44,9 @@ class StudioAudioProcessor(
     private val eqBassDb: Float = 0f,
     private val eqMidDb: Float = 0f,
     private val eqTrebleDb: Float = 0f,
-    private val volumePoints: List<VolumePoint> = emptyList()
+    private val volumePoints: List<VolumePoint> = emptyList(),
+    private val pan: Float = 0f,
+    private val echoAmount: Float = 0f
 ) : BaseAudioProcessor() {
 
     private var framesProcessed: Long = 0L
@@ -59,6 +61,11 @@ class StudioAudioProcessor(
     private var midFilters: Array<Biquad> = emptyArray()
     private var trebleFilters: Array<Biquad> = emptyArray()
 
+    // ~140ms circular delay buffer for lightweight stereo echo/reverb ambience
+    private var delayBuffer: FloatArray = FloatArray(0)
+    private var delayWriteIdx: Int = 0
+    private var delayLenFrames: Int = 0
+
     private val hasEq: Boolean
         get() = abs(eqBassDb) > 0.1f || abs(eqMidDb) > 0.1f || abs(eqTrebleDb) > 0.1f
 
@@ -67,7 +74,8 @@ class StudioAudioProcessor(
             fadeInMs <= 0L && fadeOutMs <= 0L &&
             noiseReduction <= 0.005f && !voiceEnhance &&
             (duckingAmount <= 0.005f || duckWindows.isEmpty()) &&
-            !hasEq && volumePoints.isEmpty()
+            !hasEq && volumePoints.isEmpty() &&
+            abs(pan) <= 0.02f && echoAmount <= 0.005f
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
@@ -92,6 +100,9 @@ class StudioAudioProcessor(
         val midBoost = eqMidDb + if (voiceEnhance) 3.5f else 0f
         midFilters = Array(channels) { Biquad.peaking(sampleRate.toDouble(), if (voiceEnhance) 2800.0 else 1000.0, 1.0, midBoost.toDouble()) }
         trebleFilters = Array(channels) { Biquad.highShelf(sampleRate.toDouble(), 6000.0, eqTrebleDb.toDouble()) }
+        delayLenFrames = ((sampleRate * 140L) / 1000L).toInt().coerceAtLeast(1)
+        delayBuffer = if (echoAmount > 0.005f) FloatArray(delayLenFrames * channels) else FloatArray(0)
+        delayWriteIdx = 0
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -102,6 +113,10 @@ class StudioAudioProcessor(
         val fadeInFrames = (fadeInMs * sampleRate) / 1000L
         val fadeOutFrames = (fadeOutMs * sampleRate) / 1000L
         val gateThreshold = noiseReduction * 0.06f
+        val clampedPan = pan.coerceIn(-1f, 1f)
+        val leftPanGain = if (clampedPan > 0f) 1f - clampedPan else 1f
+        val rightPanGain = if (clampedPan < 0f) 1f + clampedPan else 1f
+        val wet = echoAmount.coerceIn(0f, 0.85f)
 
         val bytesPerFrame = channels * 2
         val frameCount = remaining / bytesPerFrame
@@ -146,7 +161,7 @@ class StudioAudioProcessor(
                 gain *= gateEnv
             }
 
-            // 4. EQ + Voice Enhance + Soft Limiter
+            // 4. EQ + Voice Enhance + Echo + Pan + Soft Limiter
             for (ch in 0 until channels) {
                 var x = samples[ch]
                 if (voiceEnhance) {
@@ -155,12 +170,28 @@ class StudioAudioProcessor(
                 if (abs(eqBassDb) > 0.1f) x = bassFilters[ch].process(x)
                 if (abs(eqMidDb) > 0.1f || voiceEnhance) x = midFilters[ch].process(x)
                 if (abs(eqTrebleDb) > 0.1f) x = trebleFilters[ch].process(x)
-                x *= gain
-                if (voiceEnhance || gain > 1f) {
+                if (wet > 0.005f && delayBuffer.isNotEmpty()) {
+                    val dIdx = delayWriteIdx * channels + ch
+                    val delayed = delayBuffer[dIdx]
+                    val blended = x + delayed * wet * 0.55f
+                    delayBuffer[dIdx] = (x + delayed * (wet * 0.35f)).coerceIn(-1f, 1f)
+                    x = blended
+                }
+                val chPan = when {
+                    channels < 2 -> 1f
+                    ch == 0 -> leftPanGain
+                    ch == 1 -> rightPanGain
+                    else -> 1f
+                }
+                x *= gain * chPan
+                if (voiceEnhance || gain > 1f || wet > 0.005f) {
                     x = tanh(x.toDouble()).toFloat()
                 }
                 val pcm = (x.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                 out.putShort(pcm)
+            }
+            if (wet > 0.005f && delayBuffer.isNotEmpty()) {
+                delayWriteIdx = (delayWriteIdx + 1) % delayLenFrames
             }
         }
         out.flip()

@@ -6,8 +6,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import androidx.core.content.res.ResourcesCompat
 import androidx.media3.effect.BitmapOverlay
@@ -119,8 +121,8 @@ object CaptionTypefaceLoader {
 
 /**
  * Renders rich styled text & animated word-by-word captions into crisp bitmaps for Media3
- * OverlayEffect (supporting custom bundled TTF fonts, outline stroke, drop shadow,
- * rounded pill backgrounds, and karaoke word highlighting in both preview and exported MP4).
+ * OverlayEffect (supporting custom bundled TTF fonts, letter/line spacing, alignment, gradient fills,
+ * outline stroke, drop shadow, rounded pill backgrounds, rotation, and karaoke highlighting).
  */
 object CaptionBitmapFactory {
     fun render(
@@ -137,6 +139,7 @@ object CaptionBitmapFactory {
             textSize = textSizePx
             this.typeface = typeface
             color = layer.color
+            letterSpacing = layer.letterSpacing.coerceIn(-0.08f, 0.5f)
             textAlign = Paint.Align.LEFT
             if (layer.shadowEnabled || layer.template == CaptionTemplate.NeonOutline) {
                 val shadowCol = if (layer.template == CaptionTemplate.NeonOutline) layer.color else Color.argb(185, 0, 0, 0)
@@ -160,7 +163,7 @@ object CaptionBitmapFactory {
         val displayText = if (layer.template == CaptionTemplate.MinimalCinema) layer.text.uppercase(Locale.US) else layer.text
         val lines = displayText.split("\n").ifEmpty { listOf(" ") }
         val fm = fillPaint.fontMetrics
-        val lineHeight = (fm.descent - fm.ascent) * 1.15f
+        val lineHeight = (fm.descent - fm.ascent) * layer.lineSpacing.coerceIn(0.85f, 2.2f)
         val maxWidth = lines.maxOf { fillPaint.measureText(it) }.coerceAtLeast(16f)
 
         val bmpW = ceil(maxWidth + padH * 2 + strokeWidthPx * 2 + 24f).toInt().coerceIn(32, 2048)
@@ -175,6 +178,14 @@ object CaptionBitmapFactory {
             }
             val rect = RectF(6f, 6f, bmpW - 6f, bmpH - 6f)
             canvas.drawRoundRect(rect, 24f, 24f, bgPaint)
+        }
+
+        val gradEnd = layer.gradientEndColor
+        if (gradEnd != null) {
+            fillPaint.shader = LinearGradient(
+                0f, padV, bmpW.toFloat(), bmpH - padV,
+                layer.color, gradEnd, Shader.TileMode.CLAMP
+            )
         }
 
         val words = if (layer.words.isNotEmpty()) layer.words else SrtCodec.buildWordTimings(displayText)
@@ -201,15 +212,21 @@ object CaptionBitmapFactory {
                         )
                     }
                     if (strokeWidthPx > 0.5f) canvas.drawText(tw.word, cursorX, baselineY, strokePaint)
-                    fillPaint.color = if (isCurrent) Color.WHITE else layer.color
+                    if (gradEnd == null) fillPaint.color = if (isCurrent) Color.WHITE else layer.color
                     canvas.drawText(tw.word, cursorX, baselineY, fillPaint)
                     cursorX += wordW + spaceW
                 }
             }
         } else {
+            val contentLeft = padH + strokeWidthPx + 12f
+            val contentRight = bmpW - contentLeft
             lines.forEachIndexed { idx, line ->
                 val lw = fillPaint.measureText(line)
-                val x = (bmpW - lw) / 2f
+                val x = when (layer.alignment) {
+                    0 -> contentLeft
+                    2 -> (contentRight - lw).coerceAtLeast(contentLeft)
+                    else -> (bmpW - lw) / 2f
+                }
                 val y = padV + 12f - fm.ascent + idx * lineHeight
                 if (strokeWidthPx > 0.5f) canvas.drawText(line, x, y, strokePaint)
                 canvas.drawText(line, x, y, fillPaint)
@@ -220,8 +237,8 @@ object CaptionBitmapFactory {
 }
 
 /**
- * Media3 BitmapOverlay that animates visibility, entry motion, and word-by-word karaoke highlighting
- * cleanly across timestamps during export.
+ * Media3 BitmapOverlay that animates visibility, entry motion, rotation, and word-by-word karaoke
+ * highlighting cleanly across timestamps during export and live preview.
  */
 fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport: Boolean): TextureOverlay {
     val totalUs = (clip.outputMs * 1000L).coerceAtLeast(1L)
@@ -257,6 +274,7 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
                 return OverlaySettings.Builder()
                     .setBackgroundFrameAnchor(layer.x, layer.y)
                     .setScale(layer.scale * 0.45f, layer.scale * 0.45f)
+                    .setRotationDegrees(layer.rotation)
                     .build()
             }
             if (baseTs < 0L) baseTs = presentationTimeUs
@@ -277,6 +295,7 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
             return OverlaySettings.Builder()
                 .setBackgroundFrameAnchor(layer.x, y)
                 .setScale(scale, scale)
+                .setRotationDegrees(layer.rotation)
                 .setAlphaScale(alpha)
                 .build()
         }

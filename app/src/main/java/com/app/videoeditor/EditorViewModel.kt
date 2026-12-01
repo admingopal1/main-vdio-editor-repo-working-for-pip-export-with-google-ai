@@ -69,8 +69,8 @@ class EditorViewModel @JvmOverloads constructor(
     var projectName by mutableStateOf("My project")
     var projects by mutableStateOf(listOf<ProjectInfo>()); private set
 
-    var clips by mutableStateOf(listOf<Clip>()); private set
-    var pipClips by mutableStateOf(listOf<PipClip>()); private set
+    var clips by mutableStateOf(listOf<Clip>()); internal set
+    var pipClips by mutableStateOf(listOf<PipClip>()); internal set
     var selectedId by mutableStateOf<Long?>(null)
     var selectedPipId by mutableStateOf<Long?>(null)
     var selectedLayerId by mutableStateOf<Long?>(null)
@@ -737,6 +737,121 @@ class EditorViewModel @JvmOverloads constructor(
         }
     }
 
+    fun splitPipAtPlayhead() {
+        val p = selectedPip ?: return
+        val cursorMs = currentProjectCursorMs()
+        if (cursorMs <= p.offsetMs + 250L || cursorMs >= p.timelineEndMs - 250L) {
+            toast("Move playhead inside the selected PiP track to split")
+            return
+        }
+        if (pipClips.size >= 4) {
+            toast("Up to 4 PiP tracks supported")
+            return
+        }
+        val elapsedOutMs = cursorMs - p.offsetMs
+        record(true)
+        if (p.isImage) {
+            val first = p.copy(endMs = p.startMs + elapsedOutMs)
+            val second = p.copy(
+                id = nextId++,
+                label = "${p.label}_2".take(16),
+                startMs = 0L,
+                endMs = (p.trimmedMs - elapsedOutMs).coerceAtLeast(250L),
+                offsetMs = cursorMs,
+                zIndex = (pipClips.maxOfOrNull { it.zIndex } ?: p.zIndex) + 1
+            )
+            pipThumbs[p.id]?.let { pipThumbs[second.id] = it }
+            val idx = pipClips.indexOfFirst { it.id == p.id }
+            pipClips = pipClips.toMutableList().apply { set(idx, first); add(idx + 1, second) }
+            selectedPipId = second.id
+        } else {
+            val splitSourceMs = (p.startMs + (elapsedOutMs * p.speed).toLong()).coerceIn(p.startMs + 200L, p.endMs - 200L)
+            val first = p.copy(endMs = splitSourceMs)
+            val second = p.copy(
+                id = nextId++,
+                label = "${p.label}_2".take(16),
+                startMs = splitSourceMs,
+                endMs = p.endMs,
+                offsetMs = cursorMs,
+                zIndex = (pipClips.maxOfOrNull { it.zIndex } ?: p.zIndex) + 1
+            )
+            pipThumbs[p.id]?.let { pipThumbs[second.id] = it }
+            val idx = pipClips.indexOfFirst { it.id == p.id }
+            pipClips = pipClips.toMutableList().apply { set(idx, first); add(idx + 1, second) }
+            selectedPipId = second.id
+        }
+        toast("Split PiP track at ${fmt(cursorMs)}")
+    }
+
+    fun toggleMuteAllMainClips() {
+        if (clips.isEmpty()) return
+        val allMuted = clips.all { it.isImage || it.muted }
+        record(true)
+        clips = clips.map { if (it.isImage) it else it.copy(muted = !allMuted) }
+        selected?.let { applyClipSettings(it) }
+        toast(if (!allMuted) "Main track audio muted" else "Main track audio unmuted")
+    }
+
+    fun extractAudioFromSelectedClip() {
+        val c = selected ?: return
+        if (c.isImage) { toast("Selected clip is a photo (no audio to extract)"); return }
+        if (audioTracks.size >= 4) { toast("Up to 4 Audio Studio tracks"); return }
+        val offsetBefore = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
+        record(true)
+        val track = AudioTrack(
+            id = nextId++,
+            uri = c.uri,
+            name = "Extracted ${displayName(c.uri).substringBeforeLast('.').take(14)}",
+            volume = c.volume,
+            offsetMs = offsetBefore,
+            trimStartMs = c.startMs,
+            trimEndMs = c.endMs,
+            durationMs = c.outputMs,
+            fadeInMs = c.fadeInMs,
+            fadeOutMs = c.fadeOutMs
+        )
+        audioTracks = audioTracks + track
+        clips = clips.map { if (it.id == c.id) it.copy(muted = true) else it }
+        ensureWaveform(c.uri)
+        selected?.let { applyClipSettings(it) }
+        toast("Audio extracted to Audio Studio lane")
+    }
+
+    fun extractAudioFromSelectedPip() {
+        val p = selectedPip ?: return
+        if (p.isImage) { toast("Selected PiP is a photo (no audio to extract)"); return }
+        if (audioTracks.size >= 4) { toast("Up to 4 Audio Studio tracks"); return }
+        record(true)
+        val track = AudioTrack(
+            id = nextId++,
+            uri = p.uri,
+            name = "PiP ${p.label}",
+            volume = p.volume,
+            offsetMs = p.offsetMs,
+            trimStartMs = p.startMs,
+            trimEndMs = p.endMs,
+            durationMs = p.outputMs
+        )
+        audioTracks = audioTracks + track
+        pipClips = pipClips.map { if (it.id == p.id) it.copy(muted = true) else it }
+        ensureWaveform(p.uri)
+        selectedPip?.let { applyPipPreview(it) }
+        toast("PiP audio extracted to Audio Studio lane")
+    }
+
+    fun activeVideoPip(timelineMs: Long): PipClip? {
+        val sel = selectedPip
+        if (sel != null && !sel.isImage && timelineMs in sel.offsetMs..sel.timelineEndMs) {
+            return sel
+        }
+        val overlapping = pipClips
+            .filter { !it.isImage && timelineMs in it.offsetMs..it.timelineEndMs }
+            .maxByOrNull { it.zIndex }
+        if (overlapping != null) return overlapping
+        if (sel != null && !sel.isImage) return sel
+        return pipClips.filter { !it.isImage }.maxByOrNull { it.zIndex }
+    }
+
     fun applyPipPreview(pip: PipClip?) {
         if (pip == null || pip.isImage) {
             pipPlayer.pause()
@@ -756,6 +871,38 @@ class EditorViewModel @JvmOverloads constructor(
         }
         pipPlayer.volume = if (pip.muted) 0f else pip.volume.coerceIn(0f, 1f)
         pipPlayer.setPlaybackParameters(PlaybackParameters(pip.speed))
+    }
+
+    /**
+     * Keeps [pipPlayer] (both PiP video frames and PiP audio) synchronized with the project timeline
+     * clock [timelineMs] during playback and scrubbing.
+     */
+    fun syncPipPlayback(timelineMs: Long, mainIsPlaying: Boolean) {
+        val target = activeVideoPip(timelineMs)
+        if (target == null) {
+            if (pipPlayer.isPlaying) pipPlayer.pause()
+            return
+        }
+        applyPipPreview(target)
+        val inWindow = timelineMs in target.offsetMs until target.timelineEndMs
+        if (!inWindow) {
+            if (pipPlayer.isPlaying) pipPlayer.pause()
+            return
+        }
+        val expectedLocalMs = ((timelineMs - target.offsetMs) * target.speed).toLong()
+            .coerceIn(0L, target.trimmedMs.coerceAtLeast(1L))
+        val drift = abs(pipPlayer.currentPosition - expectedLocalMs)
+        if (!mainIsPlaying) {
+            if (pipPlayer.isPlaying) pipPlayer.pause()
+            if (drift > 90L) pipPlayer.seekTo(expectedLocalMs)
+        } else {
+            if (pipPlayer.playbackState == Player.STATE_ENDED || drift > 320L) {
+                pipPlayer.seekTo(expectedLocalMs)
+            }
+            if (!pipPlayer.isPlaying) {
+                pipPlayer.play()
+            }
+        }
     }
 
     // ---------- LUT import ----------
@@ -1268,6 +1415,9 @@ class EditorViewModel @JvmOverloads constructor(
         } else if (!c.isImage) {
             player.seekTo(localMs)
         }
+        val before = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
+        val timelineMs = before + (localMs / c.speed).toLong()
+        syncPipPlayback(timelineMs, mainIsPlaying = false)
     }
 
     fun playAll() {
@@ -1281,6 +1431,8 @@ class EditorViewModel @JvmOverloads constructor(
         applyClipSettings(vids[start])
         selectedId = vids[start].id
         player.play()
+        val startTimelineMs = vids.take(start).sumOf { it.outputMs }
+        syncPipPlayback(startTimelineMs, mainIsPlaying = true)
     }
 
     private fun syncPlaylistItem() {
@@ -1293,6 +1445,7 @@ class EditorViewModel @JvmOverloads constructor(
         if (!previewAll) return
         previewAll = false
         player.pause(); player.clearMediaItems(); previewKey = null
+        pipPlayer.pause()
         selected?.let { applyPreview(it) }
     }
 
@@ -1300,6 +1453,7 @@ class EditorViewModel @JvmOverloads constructor(
         if (!previewAll) return
         previewAll = false
         player.pause(); player.clearMediaItems(); previewKey = null
+        pipPlayer.pause()
         viewModelScope.launch { delay(150); selected?.let { applyPreview(it) } }
     }
 
@@ -1318,6 +1472,7 @@ class EditorViewModel @JvmOverloads constructor(
         for ((i, c) in playlist.withIndex()) {
             if (ms < acc + c.outputMs || i == playlist.lastIndex) {
                 player.seekTo(i, ((ms - acc) * c.speed).toLong().coerceAtLeast(0L))
+                syncPipPlayback(ms, mainIsPlaying = player.isPlaying)
                 return
             }
             acc += c.outputMs
@@ -1334,12 +1489,7 @@ class EditorViewModel @JvmOverloads constructor(
                 if (previewAll) player.seekTo(0, 0L) else player.seekTo(0)
             }
             player.play()
-            selectedPip?.let { p ->
-                if (!p.isImage) {
-                    applyPipPreview(p)
-                    pipPlayer.play()
-                }
-            }
+            syncPipPlayback(currentProjectCursorMs(), mainIsPlaying = true)
         }
     }
 

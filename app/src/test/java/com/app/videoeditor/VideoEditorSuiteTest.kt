@@ -420,4 +420,62 @@ class VideoEditorSuiteTest {
         assertFalse(resEmpty.valid)
         empty.delete()
     }
+
+    @Test
+    fun capCutTimelineOperations_extractAudioAndTrackMuteWorkAcrossMainAndPipTracks() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val mainClip = Clip(
+                id = 100L,
+                uri = Uri.parse("content://media/video/main1"),
+                durationMs = 8_000L,
+                width = 1920,
+                height = 1080,
+                startMs = 0L,
+                endMs = 8_000L,
+                volume = 1.1f
+            )
+            vm.clips = listOf(mainClip)
+            vm.selectedId = mainClip.id
+
+            val pip = PipClip(
+                id = 200L,
+                uri = Uri.parse("content://media/video/pip_audio"),
+                label = "Reaction",
+                durationMs = 6_000L,
+                width = 1080,
+                height = 1920,
+                startMs = 0L,
+                endMs = 6_000L,
+                offsetMs = 1_000L,
+                volume = 0.9f,
+                muted = false
+            )
+            vm.pipClips = listOf(pip)
+            vm.selectedPipId = pip.id
+
+            // Extract audio from PiP video into an independent Audio Studio track
+            vm.extractAudioFromSelectedPip()
+            assertEquals(1, vm.audioTracks.size)
+            assertEquals(1_000L, vm.audioTracks.first().offsetMs)
+            assertEquals(0.9f, vm.audioTracks.first().volume, 0.01f)
+            assertTrue("Source PiP must be muted after extracting audio", vm.pipClips.first().muted)
+
+            // Extract audio from Main clip into an independent Audio Studio track
+            vm.extractAudioFromSelectedClip()
+            assertEquals(2, vm.audioTracks.size)
+            assertTrue("Source main clip must be muted after extracting audio", vm.clips.first().muted)
+
+            // Toggle mute all main clips (unmutes since all were muted)
+            vm.toggleMuteAllMainClips()
+            assertFalse(vm.clips.first().muted)
+            vm.toggleMuteAllMainClips()
+            assertTrue(vm.clips.first().muted)
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+        }
+    }
 }
+

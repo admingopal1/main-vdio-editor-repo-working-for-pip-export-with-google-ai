@@ -132,6 +132,7 @@ fun PreviewCanvas(
             val activePips = vm.pipClips
                 .filter { timelineMs in it.offsetMs..it.timelineEndMs || it.id == vm.selectedPipId }
                 .sortedBy { it.zIndex }
+            val activeVideoPipId = vm.activeVideoPip(timelineMs)?.id
 
             activePips.forEach { pip ->
                 PipPreviewTile(
@@ -141,6 +142,7 @@ fun PreviewCanvas(
                     canvasWPx = canvasWPx,
                     canvasHPx = canvasHPx,
                     isSelected = pip.id == vm.selectedPipId,
+                    isPlayingVideoPip = !pip.isImage && pip.id == activeVideoPipId,
                     onSelect = { onSelectPip(pip.id) }
                 )
             }
@@ -231,6 +233,7 @@ private fun PipPreviewTile(
     canvasWPx: Float,
     canvasHPx: Float,
     isSelected: Boolean,
+    isPlayingVideoPip: Boolean,
     onSelect: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -287,10 +290,13 @@ private fun PipPreviewTile(
         }
 
     Box(boxMod, contentAlignment = Alignment.Center) {
-        if (!pip.isImage && isSelected) {
+        if (!pip.isImage && isPlayingVideoPip) {
             AndroidView(
                 factory = { c -> PlayerView(c).apply { useController = false; player = vm.pipPlayer } },
-                update = { it.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM },
+                update = {
+                    it.player = vm.pipPlayer
+                    it.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                },
                 modifier = Modifier.fillMaxSize()
             )
         } else {

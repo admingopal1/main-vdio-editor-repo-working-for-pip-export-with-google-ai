@@ -425,6 +425,7 @@ fun createPipBitmapOverlay(
     clipTimelineStartMs: Long,
     outputWidth: Int,
     outputHeight: Int,
+    fps: Int = 30,
     fallbackBitmap: Bitmap? = null
 ): TextureOverlay {
     val pipAspect = (pip.width.toFloat() / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 2.5f)
@@ -444,8 +445,8 @@ fun createPipBitmapOverlay(
     val pipStartUs = effectiveOffsetMs * 1000L
     val pipDurUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
     val pipEndUs = pipStartUs + pipDurUs
-    // ~24 fps quantization bucket (41.67 ms) so consecutive frames in the same bucket reuse the GL texture
-    val frameBucketUs = 41_667L
+    val targetFps = if (fps > 0) fps.coerceIn(24, 60) else 30
+    val frameBucketUs = (1_000_000L / targetFps).coerceAtLeast(16_666L)
 
     return object : BitmapOverlay() {
         private var bgW = outputWidth.coerceAtLeast(1)
@@ -698,6 +699,7 @@ fun buildVideoEffects(
                 clipTimelineStartMs = clipTimelineStartMs,
                 outputWidth = outputWidth,
                 outputHeight = outputHeight,
+                fps = fps,
                 fallbackBitmap = pipFallbacks[pip.id]
             )
         }
@@ -730,6 +732,7 @@ fun buildAudioProcessors(c: Clip): List<AudioProcessor> {
 fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().apply {
     putChannelMixingMatrix(ChannelMixingMatrix.create(1, 2).scaleBy(v))
     putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(v))
+    putChannelMixingMatrix(ChannelMixingMatrix.create(6, 2).scaleBy(v))
 }
 
 /**
@@ -764,9 +767,9 @@ fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlayS
         .build()
 }
 
-private fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
+fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
     val r = MediaMetadataRetriever()
-    return try {
+    val metaHasAudio = try {
         r.setDataSource(ctx, uri)
         val hasAudio = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
         hasAudio?.equals("yes", ignoreCase = true) == true || hasAudio == "1"
@@ -774,6 +777,25 @@ private fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
         false
     } finally {
         runCatching { r.release() }
+    }
+    if (metaHasAudio) return true
+
+    val ex = android.media.MediaExtractor()
+    return try {
+        ex.setDataSource(ctx, uri, null)
+        var found = false
+        for (i in 0 until ex.trackCount) {
+            val mime = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("audio/")) {
+                found = true
+                break
+            }
+        }
+        found
+    } catch (_: Exception) {
+        false
+    } finally {
+        runCatching { ex.release() }
     }
 }
 
@@ -870,6 +892,14 @@ fun buildComposition(
             .setRemoveVideo(true)
             .setEffects(Effects(pipAudioProcs, emptyList()))
             .build()
+
+        val actualPipOutMs = ((clampedEndMs - pip.startMs) / pip.speed).toLong().coerceAtLeast(100L)
+        val trailingSilenceMs = totalMs - (effectiveOffsetMs + actualPipOutMs)
+        if (trailingSilenceMs > 50L) {
+            pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, trailingSilenceMs))))
+                .setRemoveVideo(true)
+                .build()
+        }
         sequences += EditedMediaItemSequence(pipAudioItems)
     }
 

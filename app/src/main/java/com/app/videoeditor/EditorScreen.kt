@@ -109,6 +109,8 @@ fun EditorScreen(vm: EditorViewModel) {
             pos = vm.player.currentPosition
             projPos = vm.projectPositionMs()
             playing = vm.player.isPlaying
+            val activeTimelineMs = if (vm.previewAll) projPos else vm.currentProjectCursorMs()
+            vm.syncPipPlayback(activeTimelineMs, playing)
             delay(80)
         }
     }
@@ -127,9 +129,10 @@ fun EditorScreen(vm: EditorViewModel) {
     LaunchedEffect(vm.selectedPip) {
         vm.applyPipPreview(vm.selectedPip)
     }
-    LaunchedEffect(vm.clips.map { it.uri }, vm.audioTracks.map { it.uri }) {
+    LaunchedEffect(vm.clips.map { it.uri }, vm.audioTracks.map { it.uri }, vm.pipClips.map { it.uri }) {
         vm.clips.filter { !it.isImage }.forEach { vm.ensureWaveform(it.uri) }
         vm.audioTracks.forEach { vm.ensureWaveform(it.uri) }
+        vm.pipClips.filter { !it.isImage }.forEach { vm.ensureWaveform(it.uri) }
     }
     LaunchedEffect(clip == null) {
         if (clip == null && tool != null && tool != Tool.Audio && tool != Tool.Canvas && tool != Tool.SmartAi) {
@@ -332,6 +335,7 @@ fun EditorScreen(vm: EditorViewModel) {
             dpPerSec = dpPerSec,
             tick = { tick() },
             onAdd = { addMedia() },
+            onAddPip = { addPipMedia() },
             openTool = { tool = it }
         )
 
@@ -415,6 +419,7 @@ private fun StudioToolbar(
         ToolBtn(Icons.Rounded.Add, "Add", true, StudioPrimary, "tool_add_media") { addMedia() }
         ToolBtn(Icons.Rounded.PictureInPictureAlt, "PiP", clip != null, StudioPipCoral, "tool_pip") { openTool(Tool.Pip) }
         ToolBtn(Icons.Rounded.ContentCut, "Split", clip != null && !clip.isImage, StudioTextPrimary, "tool_split") { tick(); vm.split() }
+        ToolBtn(Icons.Rounded.Audiotrack, "Extract Aud", clip != null && !clip.isImage, StudioAudioEmerald, "tool_extract_audio") { tick(); vm.extractAudioFromSelectedClip() }
         ToolBtn(Icons.Rounded.AutoFixHigh, "Effects", clip != null, StudioPrimary, "tool_effects") { openTool(Tool.Effects) }
         ToolBtn(Icons.Rounded.Subtitles, "Captions", clip != null, StudioTextIndigo, "tool_text") { openTool(Tool.Text) }
         ToolBtn(Icons.Rounded.GraphicEq, "Audio", true, StudioAudioEmerald, "tool_audio") { openTool(Tool.Audio) }
