@@ -484,7 +484,6 @@ class EditorViewModel @JvmOverloads constructor(
     fun addPipUris(uris: List<Uri>) {
         if (clips.isEmpty()) { toast("Add a main video or photo first before adding PiP"); return }
         viewModelScope.launch {
-            val currentTimelineMs = currentProjectCursorMs()
             for (u in uris) {
                 if (pipClips.size >= 4) { toast("Up to 4 PiP overlay tracks"); break }
                 val loaded = withContext(Dispatchers.IO) { load(u) }
@@ -507,7 +506,7 @@ class EditorViewModel @JvmOverloads constructor(
                     height = base.height,
                     startMs = 0L,
                     endMs = minOf(base.endMs, totalMs.coerceAtLeast(3000L)),
-                    offsetMs = snapTimelineMs(currentTimelineMs),
+                    offsetMs = 0L,
                     isImage = base.isImage,
                     x = offsetCorner.first,
                     y = offsetCorner.second,
@@ -1416,7 +1415,8 @@ class EditorViewModel @JvmOverloads constructor(
             outputHeight = h,
             tracks = audioTracks,
             pipClips = pipClips,
-            fps = fps
+            fps = fps,
+            pipFallbacks = pipThumbs.toMap()
         )
         val out = File(ctx.cacheDir, "export_${System.currentTimeMillis()}.mp4")
         activeExportFile = out

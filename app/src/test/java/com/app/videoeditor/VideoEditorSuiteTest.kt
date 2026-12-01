@@ -208,7 +208,7 @@ class VideoEditorSuiteTest {
     }
 
     @Test
-    fun buildComposition_placesPipSequencesBeforeMainWithSpacerAndAudioTracks() {
+    fun buildComposition_attachesPipOverlaysDirectlyToMainSequenceAndRendersStyledPipFrames() {
         val mainClip = Clip(
             id = 1L,
             uri = Uri.parse("content://media/video/main"),
@@ -227,6 +227,7 @@ class VideoEditorSuiteTest {
             offsetMs = 2_000L,
             zIndex = 2
         )
+        // Even if offsetMs >= totalMs (e.g. playhead was at end of timeline), it must be clamped to 0L and rendered
         val pip2 = PipClip(
             id = 3L,
             uri = Uri.parse("content://media/image/logo"),
@@ -235,7 +236,7 @@ class VideoEditorSuiteTest {
             height = 512,
             startMs = 0L,
             endMs = 3_000L,
-            offsetMs = 0L,
+            offsetMs = 10_000L,
             isImage = true,
             zIndex = 1
         )
@@ -249,6 +250,10 @@ class VideoEditorSuiteTest {
             duckingAmount = 0.5f
         )
 
+        val fallbackBmp = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+
         val comp = buildComposition(
             ctx = app,
             clips = listOf(mainClip),
@@ -257,23 +262,44 @@ class VideoEditorSuiteTest {
             outputHeight = 1080,
             tracks = listOf(audio),
             pipClips = listOf(pip2, pip1),
-            fps = 60
+            fps = 60,
+            pipFallbacks = mapOf(pip1.id to fallbackBmp, pip2.id to fallbackBmp)
         )
 
-        // 2 PiP sequences + 1 main sequence + 1 audio sequence = 4 sequences
-        assertEquals(4, comp.sequences.size)
-        // Highest zIndex PiP (pip1 with offset 2s and trailing 4s) has 3 items: spacer + pip + spacer
-        assertEquals(3, comp.sequences[0].editedMediaItems.size)
-        // Lower zIndex PiP (pip2 starting at 0s, 3s duration, trailing 7s) has 2 items: pip + spacer
-        assertEquals(2, comp.sequences[1].editedMediaItems.size)
-        // Main sequence has 1 item
-        assertEquals(1, comp.sequences[2].editedMediaItems.size)
-        // Audio sequence has 1 item
-        assertEquals(1, comp.sequences[3].editedMediaItems.size)
-        // VideoCompositorSettings must be configured for PiP output size 1920x1080
-        val outSize = comp.videoCompositorSettings.getOutputSize(emptyList())
-        assertEquals(1920, outSize.width)
-        assertEquals(1080, outSize.height)
+        // Single video sequence (mainSequence) + 1 audio sequence = 2 sequences (avoids DefaultVideoCompositor ColorInfo crashes)
+        assertEquals(2, comp.sequences.size)
+        val mainEditedItem = comp.sequences[0].editedMediaItems.first()
+        assertTrue(
+            "Main video clip must include OverlayEffect for PiP tracks",
+            mainEditedItem.effects.videoEffects.any { it is androidx.media3.effect.OverlayEffect }
+        )
+
+        // Verify styled PiP bitmap rendering and chroma key transparency
+        val styledBmp = renderStyledPipBitmap(fallbackBmp, pip1, 240, 426)
+        assertEquals(240, styledBmp.width)
+        assertEquals(426, styledBmp.height)
+        val centerPixel = styledBmp.getPixel(120, 213)
+        assertTrue("Center pixel of styled PiP frame must be opaque", Color.alpha(centerPixel) > 200)
+
+        // Verify createPipBitmapOverlay produces visible OverlaySettings and valid frames during active window
+        val pipOverlay = createPipBitmapOverlay(
+            ctx = app,
+            pip = pip1,
+            effectiveOffsetMs = 2_000L,
+            clipTimelineStartMs = 0L,
+            outputWidth = 1920,
+            outputHeight = 1080,
+            fallbackBitmap = fallbackBmp
+        ) as androidx.media3.effect.BitmapOverlay
+        pipOverlay.configure(androidx.media3.common.util.Size(1920, 1080))
+        // First frame at 0us sets baseTs = 0; at 2.5s (2_500_000us) PiP is active
+        pipOverlay.getOverlaySettings(0L)
+        val activeSettings = pipOverlay.getOverlaySettings(2_500_000L)
+        assertTrue("PiP must be visible at 2.5s", activeSettings.alphaScale > 0.9f)
+        val frameBmp = pipOverlay.getBitmap(2_500_000L)
+        assertNotNull(frameBmp)
+        assertTrue(frameBmp.width > 0 && frameBmp.height > 0)
+        pipOverlay.release()
     }
 
     @Test

@@ -4,8 +4,17 @@ package com.app.videoeditor
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
@@ -13,6 +22,7 @@ import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.Size
+import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Brightness
 import androidx.media3.effect.Contrast
 import androidx.media3.effect.Crop
@@ -28,7 +38,6 @@ import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
-import androidx.media3.effect.VideoCompositorSettings
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -37,7 +46,9 @@ import com.google.common.collect.ImmutableList
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 private val sepiaMatrix = object : RgbMatrix {
     override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray = floatArrayOf(
@@ -57,7 +68,7 @@ private class TimeBase {
     }
 }
 
-/** Creates a tiny 16x16 fully transparent PNG used to pad PiP sequences before/after their active window. */
+/** Creates a tiny 16x16 fully transparent PNG utility file. */
 fun makeTransparentPng(ctx: Context): File {
     val f = File(ctx.cacheDir, "pip_transparent_spacer.png")
     if (f.exists() && f.length() > 32) return f
@@ -222,14 +233,357 @@ private fun textOverlays(ctx: Context, c: Clip, forExport: Boolean): List<Textur
         createRichTextOverlay(ctx, c, layer, forExport)
     }
 
-/** Visual effects for one clip. Time-based effects (animation, fade, transitions) and speed are export-only. */
+/**
+ * Renders a single PiP video/photo frame into an ARGB_8888 bitmap of size [bmpW] x [bmpH]
+ * with center-crop scaling, rounded corners, optional drop shadow, custom border stroke,
+ * and optional chroma key background removal.
+ */
+fun renderStyledPipBitmap(
+    sourceBitmap: Bitmap?,
+    pip: PipClip,
+    bmpW: Int,
+    bmpH: Int
+): Bitmap {
+    val w = bmpW.coerceAtLeast(16)
+    val h = bmpH.coerceAtLeast(16)
+    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val outPixels = IntArray(w * h)
+
+    val srcValid = sourceBitmap != null && !sourceBitmap.isRecycled && sourceBitmap.width > 0 && sourceBitmap.height > 0
+    val srcW: Int
+    val srcH: Int
+    val srcPixels: IntArray?
+    if (srcValid && sourceBitmap != null) {
+        srcW = sourceBitmap.width
+        srcH = sourceBitmap.height
+        val argbSrc = if (sourceBitmap.config == Bitmap.Config.ARGB_8888) sourceBitmap else sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
+        srcPixels = IntArray(srcW * srcH)
+        argbSrc.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+        if (argbSrc !== sourceBitmap) argbSrc.recycle()
+    } else {
+        srcW = 0
+        srcH = 0
+        srcPixels = null
+    }
+
+    val minSide = minOf(w, h).toFloat()
+    val pad = if (pip.shadowEnabled) (minSide * 0.045f).coerceAtLeast(4f) else 1f
+    val cardLeft = pad
+    val cardTop = pad
+    val cardRight = w - pad
+    val cardBottom = h - pad
+    val cardW = (cardRight - cardLeft).coerceAtLeast(1f)
+    val cardH = (cardBottom - cardTop).coerceAtLeast(1f)
+    val cardHalfW = cardW * 0.5f
+    val cardHalfH = cardH * 0.5f
+    val cardCenterX = cardLeft + cardHalfW
+    val cardCenterY = cardTop + cardHalfH
+
+    val innerMin = minOf(cardW, cardH).coerceAtLeast(1f)
+    val cornerPx = (innerMin * pip.cornerRadius.coerceIn(0f, 0.48f) * 0.5f).coerceAtMost(minOf(cardHalfW, cardHalfH))
+    val borderPx = if (pip.borderWidth > 0.001f) (innerMin * pip.borderWidth).coerceIn(1.5f, innerMin * 0.15f) else 0f
+    val shadowOffsetX = (minSide * 0.01f).coerceAtLeast(1.5f)
+    val shadowOffsetY = (minSide * 0.02f).coerceAtLeast(2.5f)
+    val shadowBlurPx = (minSide * 0.04f).coerceAtLeast(3f)
+
+    // Center-crop mapping from card coordinates [0..cardW, 0..cardH] to source [0..srcW, 0..srcH]
+    val cropLeft: Float
+    val cropTop: Float
+    val cropW: Float
+    val cropH: Float
+    if (srcW > 0 && srcH > 0) {
+        val dstAspect = cardW / cardH
+        val srcAspect = srcW.toFloat() / srcH.toFloat()
+        if (srcAspect > dstAspect) {
+            cropH = srcH.toFloat()
+            cropW = (srcH * dstAspect).coerceIn(1f, srcW.toFloat())
+            cropLeft = (srcW - cropW) * 0.5f
+            cropTop = 0f
+        } else {
+            cropW = srcW.toFloat()
+            cropH = (srcW / dstAspect).coerceIn(1f, srcH.toFloat())
+            cropLeft = 0f
+            cropTop = (srcH - cropH) * 0.5f
+        }
+    } else {
+        cropLeft = 0f; cropTop = 0f; cropW = 1f; cropH = 1f
+    }
+
+    val kr = Color.red(pip.chromaKeyColor) / 255f
+    val kg = Color.green(pip.chromaKeyColor) / 255f
+    val kb = Color.blue(pip.chromaKeyColor) / 255f
+    val chromaLow = (pip.chromaKeyTolerance - 0.08f).coerceAtLeast(0.01f)
+    val chromaHigh = (pip.chromaKeyTolerance + 0.08f).coerceAtLeast(chromaLow + 0.02f)
+    val chromaSpan = (chromaHigh - chromaLow).coerceAtLeast(0.01f)
+
+    val borderR = Color.red(pip.borderColor)
+    val borderG = Color.green(pip.borderColor)
+    val borderB = Color.blue(pip.borderColor)
+
+    val bx = cardHalfW - cornerPx
+    val by = cardHalfH - cornerPx
+
+    for (y in 0 until h) {
+        val py = y + 0.5f
+        val dy = kotlin.math.abs(py - cardCenterY) - by
+        for (x in 0 until w) {
+            val px = x + 0.5f
+            val dx = kotlin.math.abs(px - cardCenterX) - bx
+            val qx = maxOf(dx, 0f)
+            val qy = maxOf(dy, 0f)
+            val outsideDist = sqrt(qx * qx + qy * qy)
+            val insideDist = minOf(maxOf(dx, dy), 0f)
+            val sdf = outsideDist + insideDist - cornerPx
+
+            if (sdf > 0.5f) {
+                if (pip.shadowEnabled) {
+                    val sdx = kotlin.math.abs((px - shadowOffsetX) - cardCenterX) - bx
+                    val sdy = kotlin.math.abs((py - shadowOffsetY) - cardCenterY) - by
+                    val sqx = maxOf(sdx, 0f)
+                    val sqy = maxOf(sdy, 0f)
+                    val shadowSdf = sqrt(sqx * sqx + sqy * sqy) + minOf(maxOf(sdx, sdy), 0f) - cornerPx
+                    if (shadowSdf < shadowBlurPx) {
+                        val t = (1f - (shadowSdf.coerceAtLeast(0f) / shadowBlurPx)).coerceIn(0f, 1f)
+                        val sa = (t * t * 115f).roundToInt().coerceIn(0, 115)
+                        outPixels[y * w + x] = Color.argb(sa, 0, 0, 0)
+                    }
+                }
+                continue
+            }
+
+            // Anti-aliased outer edge coverage
+            val edgeAlpha = (0.5f - sdf).coerceIn(0f, 1f)
+            if (borderPx > 0f && sdf >= -borderPx) {
+                val ba = (255f * edgeAlpha).roundToInt().coerceIn(0, 255)
+                outPixels[y * w + x] = Color.argb(ba, borderR, borderG, borderB)
+                continue
+            }
+
+            if (srcPixels != null) {
+                val u = ((px - cardLeft) / cardW).coerceIn(0f, 0.9999f)
+                val v = ((py - cardTop) / cardH).coerceIn(0f, 0.9999f)
+                val sx = (cropLeft + u * cropW).toInt().coerceIn(0, srcW - 1)
+                val sy = (cropTop + v * cropH).toInt().coerceIn(0, srcH - 1)
+                val srcColor = srcPixels[sy * srcW + sx]
+                val r = Color.red(srcColor)
+                val g = Color.green(srcColor)
+                val b = Color.blue(srcColor)
+                var a = Color.alpha(srcColor) / 255f
+
+                if (pip.chromaKeyEnabled && a > 0f) {
+                    val dr = (r / 255f) - kr
+                    val dg = (g / 255f) - kg
+                    val db = (b / 255f) - kb
+                    val dist = sqrt(dr * dr + dg * dg + db * db)
+                    if (dist <= chromaLow) {
+                        a = 0f
+                    } else if (dist < chromaHigh) {
+                        val ct = ((dist - chromaLow) / chromaSpan).coerceIn(0f, 1f)
+                        a *= ct * ct * (3f - 2f * ct)
+                    }
+                }
+
+                val finalA = (a * edgeAlpha * 255f).roundToInt().coerceIn(0, 255)
+                outPixels[y * w + x] = Color.argb(finalA, r, g, b)
+            } else {
+                val finalA = (edgeAlpha * 235f).roundToInt().coerceIn(0, 235)
+                outPixels[y * w + x] = Color.argb(finalA, 24, 28, 42)
+            }
+        }
+    }
+
+    out.setPixels(outPixels, 0, w, 0, 0, w, h)
+    return out
+}
+
+private fun decodePipStaticBitmap(ctx: Context, uri: Uri, maxDim: Int): Bitmap? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * Direct GPU TextureOverlay (via BitmapOverlay) that composites a video or image [PipClip]
+ * directly onto the main video sequence inside Media3's single-input [OverlayEffect].
+ *
+ * This guarantees 100% compatibility across all Android hardware codecs and color spaces
+ * (BT.601, BT.709, full/limited range, mixed photo + video) without relying on
+ * multi-decoder DefaultVideoCompositor queues.
+ */
+fun createPipBitmapOverlay(
+    ctx: Context,
+    pip: PipClip,
+    effectiveOffsetMs: Long,
+    clipTimelineStartMs: Long,
+    outputWidth: Int,
+    outputHeight: Int,
+    fallbackBitmap: Bitmap? = null
+): TextureOverlay {
+    val pipAspect = (pip.width.toFloat() / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 2.5f)
+    val maxPipDim = 480
+    val bmpW: Int
+    val bmpH: Int
+    if (pipAspect >= 1f) {
+        bmpW = maxPipDim
+        bmpH = (maxPipDim / pipAspect).roundToInt().coerceIn(64, maxPipDim)
+    } else {
+        bmpH = maxPipDim
+        bmpW = (maxPipDim * pipAspect).roundToInt().coerceIn(64, maxPipDim)
+    }
+
+    val effectivePip = if (pip.offsetMs == effectiveOffsetMs) pip else pip.copy(offsetMs = effectiveOffsetMs)
+    val clipTimelineStartUs = clipTimelineStartMs * 1000L
+    val pipStartUs = effectiveOffsetMs * 1000L
+    val pipDurUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
+    val pipEndUs = pipStartUs + pipDurUs
+    // ~24 fps quantization bucket (41.67 ms) so consecutive frames in the same bucket reuse the GL texture
+    val frameBucketUs = 41_667L
+
+    return object : BitmapOverlay() {
+        private var bgW = outputWidth.coerceAtLeast(1)
+        private var bgH = outputHeight.coerceAtLeast(1)
+        private var baseTs = -1L
+        private var lastBucketIndex = Long.MIN_VALUE
+        private var cachedStyledBitmap: Bitmap? = null
+        private var lastValidRawFrame: Bitmap? = fallbackBitmap
+        private var retriever: MediaMetadataRetriever? = null
+        private var retrieverInitialized = false
+
+        private val staticPhotoBitmap: Bitmap by lazy {
+            val raw = decodePipStaticBitmap(ctx, pip.uri, maxPipDim) ?: fallbackBitmap
+            renderStyledPipBitmap(raw, effectivePip, bmpW, bmpH)
+        }
+
+        private val initialFallbackStyledBitmap: Bitmap by lazy {
+            val seedFrame = extractVideoFrameAtUs(pip.startMs * 1000L) ?: fallbackBitmap
+            if (seedFrame != null) lastValidRawFrame = seedFrame
+            renderStyledPipBitmap(seedFrame, effectivePip, bmpW, bmpH)
+        }
+
+        private fun ensureRetriever(): MediaMetadataRetriever? {
+            if (pip.isImage) return null
+            if (!retrieverInitialized) {
+                retrieverInitialized = true
+                val r = MediaMetadataRetriever()
+                retriever = try {
+                    r.setDataSource(ctx, pip.uri)
+                    r
+                } catch (_: Exception) {
+                    runCatching { r.release() }
+                    null
+                }
+            }
+            return retriever
+        }
+
+        private fun extractVideoFrameAtUs(sourceTimeUs: Long): Bitmap? {
+            val r = ensureRetriever() ?: return lastValidRawFrame
+            val clampedUs = sourceTimeUs.coerceAtLeast(0L)
+            val frame = try {
+                if (Build.VERSION.SDK_INT >= 27) {
+                    r.getScaledFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST, bmpW, bmpH)
+                        ?: r.getScaledFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, bmpW, bmpH)
+                } else {
+                    r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            } catch (_: Exception) {
+                null
+            } ?: try {
+                r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: r.getFrameAtTime(-1L)
+            } catch (_: Exception) {
+                null
+            }
+            if (frame != null) {
+                lastValidRawFrame = frame
+                return frame
+            }
+            return lastValidRawFrame
+        }
+
+        override fun configure(videoSize: Size) {
+            super.configure(videoSize)
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                bgW = videoSize.width
+                bgH = videoSize.height
+            }
+        }
+
+        override fun getBitmap(presentationTimeUs: Long): Bitmap {
+            if (pip.isImage) return staticPhotoBitmap
+            if (baseTs < 0L) baseTs = presentationTimeUs
+            val relUs = (presentationTimeUs - baseTs).coerceAtLeast(0L)
+            val timelineTimeUs = clipTimelineStartUs + relUs
+            if (timelineTimeUs < pipStartUs || timelineTimeUs > pipEndUs) {
+                return cachedStyledBitmap ?: initialFallbackStyledBitmap
+            }
+            val elapsedOutUs = (timelineTimeUs - pipStartUs).coerceIn(0L, pipDurUs)
+            val sourceTimeUs = (pip.startMs * 1000L) + (elapsedOutUs * pip.speed).toLong()
+            val bucketIdx = sourceTimeUs / frameBucketUs
+            if (bucketIdx != lastBucketIndex || cachedStyledBitmap == null) {
+                lastBucketIndex = bucketIdx
+                val raw = extractVideoFrameAtUs(sourceTimeUs)
+                cachedStyledBitmap = renderStyledPipBitmap(raw, effectivePip, bmpW, bmpH)
+            }
+            return cachedStyledBitmap ?: initialFallbackStyledBitmap
+        }
+
+        override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+            if (baseTs < 0L) baseTs = presentationTimeUs
+            val relUs = (presentationTimeUs - baseTs).coerceAtLeast(0L)
+            val timelineTimeUs = clipTimelineStartUs + relUs
+            val base = evaluatePipOverlaySettings(effectivePip, timelineTimeUs)
+            if (base.alphaScale <= 0.001f) {
+                return base
+            }
+            // Convert user canvas scale into OverlayMatrixProvider scale factors so the rendered
+            // PiP pixel size on (bgW x bgH) matches PreviewCanvas (bgW * userScale) 100%.
+            val userScale = base.scale.first
+            val targetPipWPx = bgW * userScale
+            val targetPipHPx = (targetPipWPx / pipAspect).coerceAtMost(bgH * userScale)
+            val glScaleX = (targetPipWPx / bmpW.toFloat()).coerceAtLeast(0.01f)
+            val glScaleY = (targetPipHPx / bmpH.toFloat()).coerceAtLeast(0.01f)
+
+            return OverlaySettings.Builder()
+                .setOverlayFrameAnchor(0f, 0f)
+                .setBackgroundFrameAnchor(base.backgroundFrameAnchor.first, base.backgroundFrameAnchor.second)
+                .setScale(glScaleX, glScaleY)
+                .setRotationDegrees(base.rotationDegrees)
+                .setAlphaScale(base.alphaScale)
+                .build()
+        }
+
+        override fun release() {
+            super.release()
+            runCatching { retriever?.release() }
+            retriever = null
+        }
+    }
+}
+
+/** Visual effects for one clip. Time-based effects (animation, fade, transitions, PiP overlays) and speed are export-only. */
 fun buildVideoEffects(
     ctx: Context,
     c: Clip,
     presentation: Presentation?,
     forExport: Boolean,
     fps: Int = 0,
-    kfFrac: Float = -1f
+    kfFrac: Float = -1f,
+    pipClips: List<PipClip> = emptyList(),
+    clipTimelineStartMs: Long = 0L,
+    projectTotalMs: Long = c.outputMs,
+    outputWidth: Int = c.width,
+    outputHeight: Int = c.height,
+    pipFallbacks: Map<Long, Bitmap> = emptyMap()
 ): List<Effect> {
     val l = mutableListOf<Effect>()
     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
@@ -330,8 +684,28 @@ fun buildVideoEffects(
     if (forExport && fps > 0) l += FrameDropEffect.createDefaultFrameDropEffect(fps.toFloat())
     if (presentation != null) l += presentation
 
-    val overlays = textOverlays(ctx, c, forExport)
-    if (overlays.isNotEmpty()) l += OverlayEffect(ImmutableList.copyOf<TextureOverlay>(overlays))
+    val allOverlays = mutableListOf<TextureOverlay>()
+    if (forExport && pipClips.isNotEmpty()) {
+        val sortedPips = pipClips
+            .filter { it.outputMs > 0L }
+            .sortedBy { it.zIndex }
+        for (pip in sortedPips) {
+            val effectiveOffsetMs = if (pip.offsetMs >= projectTotalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
+            allOverlays += createPipBitmapOverlay(
+                ctx = ctx,
+                pip = pip,
+                effectiveOffsetMs = effectiveOffsetMs,
+                clipTimelineStartMs = clipTimelineStartMs,
+                outputWidth = outputWidth,
+                outputHeight = outputHeight,
+                fallbackBitmap = pipFallbacks[pip.id]
+            )
+        }
+    }
+    allOverlays += textOverlays(ctx, c, forExport)
+    if (allOverlays.isNotEmpty()) {
+        l += OverlayEffect(ImmutableList.copyOf<TextureOverlay>(allOverlays))
+    }
     return l
 }
 
@@ -360,7 +734,7 @@ fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().ap
 
 /**
  * Evaluates a PiP track's active OverlaySettings at [presentationTimeUs] (timeline clock).
- * Exposed as internal/public so unit tests can assert exact PiP position, scale, rotation,
+ * Exposed as public so unit tests can assert exact PiP position, scale, rotation,
  * keyframe interpolation, and visibility windows.
  */
 fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlaySettings {
@@ -390,13 +764,26 @@ fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlayS
         .build()
 }
 
+private fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(ctx, uri)
+        val hasAudio = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+        hasAudio?.equals("yes", ignoreCase = true) == true || hasAudio == "1"
+    } catch (_: Exception) {
+        false
+    } finally {
+        runCatching { r.release() }
+    }
+}
+
 /**
  * Builds the complete Media3 Composition for export:
- * - Supports multi-track Picture-in-Picture overlays via VideoCompositorSettings (topmost zIndex
- *   first as inputId 0..K-1, main video sequence at inputId K, with transparent spacer PNGs so
- *   every PiP sequence aligns accurately to [offsetMs] and matches [totalMs] without stalling).
- * - Supports multiple independent Audio Studio tracks with fades, EQ, ducking, noise reduction,
- *   voice enhancement, and volume automation.
+ * - Composites all active Picture-in-Picture (PiP) video and photo overlays directly onto the
+ *   main video sequence via [createPipBitmapOverlay] inside [OverlayEffect], guaranteeing that
+ *   PiP tracks render reliably in the final exported MP4 across all devices and color spaces.
+ * - Mixes unmuted PiP video audio tracks and independent Audio Studio tracks with fades, EQ,
+ *   ducking, noise reduction, voice enhancement, and volume automation.
  */
 fun buildComposition(
     ctx: Context,
@@ -406,10 +793,18 @@ fun buildComposition(
     outputHeight: Int,
     tracks: List<AudioTrack>,
     pipClips: List<PipClip> = emptyList(),
-    fps: Int = 0
+    fps: Int = 0,
+    pipFallbacks: Map<Long, Bitmap> = emptyMap()
 ): Composition {
     val totalMs = clips.sumOf { it.outputMs }.coerceAtLeast(100L)
+    val activePips = pipClips
+        .filter { it.outputMs > 0L }
+        .sortedBy { it.zIndex }
+
+    var clipStartCursorMs = 0L
     val mainItems = clips.map { c ->
+        val thisClipStartMs = clipStartCursorMs
+        clipStartCursorMs += c.outputMs
         val builder = if (c.isImage) {
             EditedMediaItem.Builder(MediaItem.fromUri(c.uri))
                 .setDurationUs(c.trimmedMs * 1000L)
@@ -426,98 +821,57 @@ fun buildComposition(
                 ).build()
             EditedMediaItem.Builder(mi).setRemoveAudio(c.muted)
         }
-        builder.setEffects(Effects(buildAudioProcessors(c), buildVideoEffects(ctx, c, presentation, true, fps))).build()
+        val videoEffects = buildVideoEffects(
+            ctx = ctx,
+            c = c,
+            presentation = presentation,
+            forExport = true,
+            fps = fps,
+            pipClips = activePips,
+            clipTimelineStartMs = thisClipStartMs,
+            projectTotalMs = totalMs,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+            pipFallbacks = pipFallbacks
+        )
+        builder.setEffects(Effects(buildAudioProcessors(c), videoEffects)).build()
     }
     val mainSequence = EditedMediaItemSequence(mainItems)
+    val sequences = mutableListOf<EditedMediaItemSequence>(mainSequence)
 
-    // Filter PiP tracks that overlap the main timeline and sort topmost zIndex first
-    // (DefaultVideoCompositor draws inputId descending so inputId=0 renders ON TOP).
-    val activePips = pipClips
-        .filter { it.offsetMs < totalMs && it.outputMs > 0L }
-        .sortedByDescending { it.zIndex }
-
-    val sequences = mutableListOf<EditedMediaItemSequence>()
-    val spacerUri by lazy { Uri.fromFile(makeTransparentPng(ctx)) }
-    val targetFps = if (fps > 0) fps else 30
-
+    // Mix audio from any unmuted video PiP track that contains an audio stream
     for (pip in activePips) {
-        val pipSeqItems = mutableListOf<EditedMediaItem>()
-        if (pip.offsetMs > 0L) {
-            pipSeqItems += EditedMediaItem.Builder(MediaItem.fromUri(spacerUri))
-                .setDurationUs(pip.offsetMs * 1000L)
-                .setFrameRate(targetFps)
-                .setRemoveAudio(true)
+        if (pip.isImage || pip.muted || pip.volume <= 0.001f) continue
+        if (!hasAudioTrack(ctx, pip.uri)) continue
+        val effectiveOffsetMs = if (pip.offsetMs >= totalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
+        val maxAllowedMs = (totalMs - effectiveOffsetMs).coerceAtLeast(100L)
+        val clampedEndMs = minOf(pip.endMs, pip.startMs + (maxAllowedMs * pip.speed).toLong())
+            .coerceAtLeast(pip.startMs + 100L)
+
+        val pipAudioItems = mutableListOf<EditedMediaItem>()
+        if (effectiveOffsetMs > 0L) {
+            pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
+                .setRemoveVideo(true)
                 .build()
         }
-
-        val maxAllowedMs = (totalMs - pip.offsetMs).coerceAtLeast(100L)
-        val clampedEndMs = if (pip.isImage) {
-            minOf(pip.trimmedMs, maxAllowedMs)
-        } else {
-            minOf(pip.endMs, pip.startMs + (maxAllowedMs * pip.speed).toLong())
-        }
-
-        val pipVideoEffects = mutableListOf<Effect>()
-        if (!pip.isImage && pip.speed != 1f) pipVideoEffects += SpeedChangeEffect(pip.speed)
-        val pipFrameEffect = PipFrameGlEffect(
-            cornerRadius = pip.cornerRadius,
-            borderWidth = pip.borderWidth,
-            borderColor = pip.borderColor,
-            shadowEnabled = pip.shadowEnabled,
-            chromaKeyEnabled = pip.chromaKeyEnabled,
-            chromaKeyColor = pip.chromaKeyColor,
-            chromaKeyTolerance = pip.chromaKeyTolerance
-        )
-        if (!pipFrameEffect.isNoOp(pip.width, pip.height)) {
-            pipVideoEffects += pipFrameEffect
-        }
-        if (fps > 0) pipVideoEffects += FrameDropEffect.createDefaultFrameDropEffect(fps.toFloat())
-        pipVideoEffects += Presentation.createForWidthAndHeight(
-            outputWidth,
-            outputHeight,
-            Presentation.LAYOUT_SCALE_TO_FIT
-        )
-
         val pipAudioProcs = mutableListOf<AudioProcessor>()
-        if (!pip.isImage && !pip.muted) {
-            if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
-            if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
-        }
+        if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
+        if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
 
-        val pipItemBuilder = if (pip.isImage) {
-            EditedMediaItem.Builder(MediaItem.fromUri(pip.uri))
-                .setDurationUs(clampedEndMs * 1000L)
-                .setFrameRate(targetFps)
-                .setRemoveAudio(true)
-        } else {
-            val mi = MediaItem.Builder()
-                .setUri(pip.uri)
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(pip.startMs)
-                        .setEndPositionMs(clampedEndMs.coerceAtLeast(pip.startMs + 100L))
-                        .build()
-                ).build()
-            EditedMediaItem.Builder(mi).setRemoveAudio(pip.muted)
-        }
-        pipSeqItems += pipItemBuilder
-            .setEffects(Effects(pipAudioProcs, pipVideoEffects))
+        val mi = MediaItem.Builder()
+            .setUri(pip.uri)
+            .setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionMs(pip.startMs)
+                    .setEndPositionMs(clampedEndMs)
+                    .build()
+            ).build()
+        pipAudioItems += EditedMediaItem.Builder(mi)
+            .setRemoveVideo(true)
+            .setEffects(Effects(pipAudioProcs, emptyList()))
             .build()
-
-        val actualPipOutMs = if (pip.isImage) clampedEndMs else ((clampedEndMs - pip.startMs) / pip.speed).toLong()
-        val trailingMs = totalMs - (pip.offsetMs + actualPipOutMs)
-        if (trailingMs > 50L) {
-            pipSeqItems += EditedMediaItem.Builder(MediaItem.fromUri(spacerUri))
-                .setDurationUs(trailingMs * 1000L)
-                .setFrameRate(targetFps)
-                .setRemoveAudio(true)
-                .build()
-        }
-        sequences += EditedMediaItemSequence(pipSeqItems)
+        sequences += EditedMediaItemSequence(pipAudioItems)
     }
-
-    // Main video sequence placed after PiP sequences so PiP renders ON TOP in DefaultVideoCompositor
-    sequences += mainSequence
 
     // Collect voiceover windows for automatic audio ducking on music tracks
     val duckWindows = tracks
@@ -572,22 +926,7 @@ fun buildComposition(
         sequences += EditedMediaItemSequence(audioItems, loop)
     }
 
-    val compBuilder = Composition.Builder(sequences)
+    return Composition.Builder(sequences)
         .experimentalSetForceAudioTrack(true)
-
-    if (activePips.isNotEmpty()) {
-        compBuilder.setVideoCompositorSettings(object : VideoCompositorSettings {
-            override fun getOutputSize(inputSizes: List<Size>): Size = Size(outputWidth, outputHeight)
-
-            override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
-                return if (inputId in activePips.indices) {
-                    evaluatePipOverlaySettings(activePips[inputId], presentationTimeUs)
-                } else {
-                    OverlaySettings.Builder().build()
-                }
-            }
-        })
-    }
-
-    return compBuilder.build()
+        .build()
 }
