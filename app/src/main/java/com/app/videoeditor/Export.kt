@@ -3,22 +3,16 @@
 package com.app.videoeditor
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.graphics.Typeface
 import android.net.Uri
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.AbsoluteSizeSpan
-import android.text.style.BackgroundColorSpan
-import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
-import android.text.style.TypefaceSpan
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
+import androidx.media3.common.util.Size
 import androidx.media3.effect.Brightness
 import androidx.media3.effect.Contrast
 import androidx.media3.effect.Crop
@@ -33,13 +27,15 @@ import androidx.media3.effect.RgbFilter
 import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SpeedChangeEffect
-import androidx.media3.effect.TextOverlay
 import androidx.media3.effect.TextureOverlay
+import androidx.media3.effect.VideoCompositorSettings
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import com.google.common.collect.ImmutableList
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -59,6 +55,17 @@ private class TimeBase {
         if (base < 0) base = t
         return (t - base).coerceAtLeast(0L)
     }
+}
+
+/** Creates a tiny 16x16 fully transparent PNG used to pad PiP sequences before/after their active window. */
+fun makeTransparentPng(ctx: Context): File {
+    val f = File(ctx.cacheDir, "pip_transparent_spacer.png")
+    if (f.exists() && f.length() > 32) return f
+    val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+    bmp.eraseColor(0x00000000)
+    FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    bmp.recycle()
+    return f
 }
 
 private fun animEffect(c: Clip): Effect? {
@@ -152,93 +159,78 @@ private fun kfEffects(c: Clip, previewFrac: Float, forExport: Boolean): List<Eff
     return out
 }
 
-private fun fadeEffect(c: Clip): Effect? {
-    if (c.fadeInMs <= 0L && c.fadeOutMs <= 0L) return null
-    val total = c.outputMs * 1000L
-    val inUs = c.fadeInMs * 1000L
-    val outUs = c.fadeOutMs * 1000L
-    val tb = TimeBase()
-    return object : RgbMatrix {
-        override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
-            val t = tb.rel(presentationTimeUs)
-            var f = 1f
-            if (inUs > 0 && t < inUs) f = t.toFloat() / inUs
-            if (outUs > 0 && t > total - outUs) f = minOf(f, (total - t).toFloat() / outUs)
-            f = f.coerceIn(0f, 1f)
-            return floatArrayOf(
-                f, 0f, 0f, 0f,
-                0f, f, 0f, 0f,
-                0f, 0f, f, 0f,
-                0f, 0f, 0f, 1f
-            )
-        }
-    }
-}
-
-private fun styledText(t: TextLayer): SpannableString {
-    val s = SpannableString(t.text)
-    val n = s.length
-    val flag = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-    s.setSpan(ForegroundColorSpan(t.color), 0, n, flag)
-    s.setSpan(AbsoluteSizeSpan(72), 0, n, flag)
-    s.setSpan(TypefaceSpan(FONT_NAMES[t.font.coerceIn(0, FONT_NAMES.lastIndex)]), 0, n, flag)
-    if (t.bold) s.setSpan(StyleSpan(Typeface.BOLD), 0, n, flag)
-    if (t.background) s.setSpan(BackgroundColorSpan(0xB3000000.toInt()), 0, n, flag)
-    return s
-}
-
-/** Text that only shows between startFrac..endFrac of the clip and can animate in (export only). */
-private fun timedOverlay(c: Clip, t: TextLayer): TextureOverlay {
-    val text = styledText(t)
+private fun transitionAndFadeEffects(c: Clip): List<Effect> {
+    val out = mutableListOf<Effect>()
     val total = (c.outputMs * 1000L).coerceAtLeast(1L)
-    val startUs = (t.startFrac * total).toLong()
-    val endUs = (t.endFrac * total).toLong()
-    val animUs = 400_000L
-    val tb = TimeBase()
-    return object : TextOverlay() {
-        override fun getText(presentationTimeUs: Long): SpannableString = text
+    val inUs = c.fadeInMs * 1000L
+    val outUs = maxOf(c.fadeOutMs, c.transitionMs) * 1000L
 
-        override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
-            val r = tb.rel(presentationTimeUs)
-            val visible = r in startUs..endUs
-            var alpha = if (visible) 1f else 0f
-            var scale = t.scale
-            var y = t.y
-            if (visible) {
-                val a = ((r - startUs).toFloat() / animUs).coerceIn(0f, 1f)
-                when (t.anim) {
-                    TextAnim.Fade -> alpha = a
-                    TextAnim.Pop -> scale = t.scale * (0.5f + 0.5f * a)
-                    TextAnim.SlideUp -> y = t.y - 0.25f * (1f - a)
-                    TextAnim.None -> {}
+    if (inUs > 0L || outUs > 0L) {
+        val flashWhite = c.transitionType == TransitionType.FlashWhite && c.transitionMs > 0L
+        val tb = TimeBase()
+        out += object : RgbMatrix {
+            override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
+                val t = tb.rel(presentationTimeUs)
+                var f = 1f
+                if (inUs > 0 && t < inUs) f = t.toFloat() / inUs
+                if (outUs > 0 && t > total - outUs) {
+                    val outProg = ((total - t).toFloat() / outUs).coerceIn(0f, 1f)
+                    if (flashWhite) {
+                        val boost = 1f + (1f - outProg) * 2.5f
+                        return floatArrayOf(
+                            boost, 0f, 0f, 0f,
+                            0f, boost, 0f, 0f,
+                            0f, 0f, boost, 0f,
+                            0f, 0f, 0f, 1f
+                        )
+                    }
+                    f = minOf(f, outProg)
                 }
+                return diagMatrix(f)
             }
-            return OverlaySettings.Builder()
-                .setBackgroundFrameAnchor(t.x, y)
-                .setScale(scale, scale)
-                .setAlphaScale(alpha)
-                .build()
         }
     }
+
+    if (c.transitionMs > 0L && (c.transitionType == TransitionType.SlideLeft || c.transitionType == TransitionType.ZoomBlur)) {
+        val trUs = c.transitionMs * 1000L
+        val tb = TimeBase()
+        out += object : MatrixTransformation {
+            override fun getMatrix(presentationTimeUs: Long): Matrix {
+                val t = tb.rel(presentationTimeUs)
+                val m = Matrix()
+                if (t > total - trUs) {
+                    val p = ((t - (total - trUs)).toFloat() / trUs).coerceIn(0f, 1f)
+                    val eased = p * p
+                    when (c.transitionType) {
+                        TransitionType.SlideLeft -> m.postTranslate(-2f * eased, 0f)
+                        TransitionType.ZoomBlur -> {
+                            val s = 1f + 0.6f * eased
+                            m.postScale(s, s)
+                        }
+                        else -> {}
+                    }
+                }
+                return m
+            }
+        }
+    }
+    return out
 }
 
-private fun textOverlays(c: Clip, forExport: Boolean): List<TextureOverlay> =
-    c.layers.filter { it.text.isNotBlank() }.map { t ->
-        if (forExport && (t.startFrac > 0f || t.endFrac < 1f || t.anim != TextAnim.None)) {
-            timedOverlay(c, t)
-        } else {
-            TextOverlay.createStaticTextOverlay(
-                styledText(t),
-                OverlaySettings.Builder()
-                    .setBackgroundFrameAnchor(t.x, t.y)
-                    .setScale(t.scale, t.scale)
-                    .build()
-            )
-        }
+private fun textOverlays(ctx: Context, c: Clip, forExport: Boolean): List<TextureOverlay> =
+    c.layers.filter { it.text.isNotBlank() }.map { layer ->
+        createRichTextOverlay(ctx, c, layer, forExport)
     }
 
-/** Visual effects for one clip. Time-based effects (animation, fade) and speed are export-only. */
-fun buildVideoEffects(c: Clip, presentation: Presentation?, forExport: Boolean, fps: Int = 0, kfFrac: Float = -1f): List<Effect> {
+/** Visual effects for one clip. Time-based effects (animation, fade, transitions) and speed are export-only. */
+fun buildVideoEffects(
+    ctx: Context,
+    c: Clip,
+    presentation: Presentation?,
+    forExport: Boolean,
+    fps: Int = 0,
+    kfFrac: Float = -1f
+): List<Effect> {
     val l = mutableListOf<Effect>()
     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
 
@@ -297,12 +289,48 @@ fun buildVideoEffects(c: Clip, presentation: Presentation?, forExport: Boolean, 
             l += HslAdjustment.Builder().adjustSaturation(60f).build()
             l += Contrast(0.2f)
         }
+        Filter.TealOrange -> {
+            l += RgbAdjustment.Builder().setRedScale(1.14f).setGreenScale(1.01f).setBlueScale(0.92f).build()
+            l += Contrast(0.18f)
+            l += HslAdjustment.Builder().adjustSaturation(18f).build()
+        }
+        Filter.Kodak -> {
+            l += RgbAdjustment.Builder().setRedScale(1.08f).setGreenScale(1.02f).setBlueScale(0.94f).build()
+            l += Contrast(0.22f)
+            l += Brightness(0.03f)
+        }
+        Filter.Moody -> {
+            l += HslAdjustment.Builder().adjustSaturation(-28f).build()
+            l += Contrast(0.25f)
+            l += Brightness(-0.06f)
+        }
     }
-    if (forExport) fadeEffect(c)?.let { l += it }
+
+    val parsedLut = c.lutPath?.let { LutParser.parseCubeFile(it, c.lutName) }
+    val glGrade = CinematicGradeGlEffect(
+        blur = c.blur,
+        sharpen = c.sharpen,
+        glow = c.glow,
+        vignette = c.vignette,
+        shadows = c.shadows,
+        highlights = c.highlights,
+        chromaKeyEnabled = c.chromaKeyEnabled,
+        chromaKeyColor = c.chromaKeyColor,
+        chromaKeyTolerance = c.chromaKeyTolerance,
+        maskShape = c.maskShape,
+        maskFeather = c.maskFeather,
+        lut = parsedLut,
+        lutIntensity = c.lutIntensity
+    )
+    if (!glGrade.isNoOp(c.width, c.height)) {
+        l += glGrade
+    }
+
+    if (forExport) l += transitionAndFadeEffects(c)
     if (forExport && fps > 0) l += FrameDropEffect.createDefaultFrameDropEffect(fps.toFloat())
     if (presentation != null) l += presentation
 
-    val overlays = textOverlays(c, forExport)
+    val overlays = textOverlays(ctx, c, forExport)
     if (overlays.isNotEmpty()) l += OverlayEffect(ImmutableList.copyOf<TextureOverlay>(overlays))
     return l
 }
@@ -310,7 +338,18 @@ fun buildVideoEffects(c: Clip, presentation: Presentation?, forExport: Boolean, 
 fun buildAudioProcessors(c: Clip): List<AudioProcessor> {
     val l = mutableListOf<AudioProcessor>()
     if (c.speed != 1f && !c.isImage) l += SonicAudioProcessor().apply { setSpeed(c.speed) }
-    if (c.volume != 1f && !c.muted) l += volumeProcessor(c.volume)
+    if (!c.muted && (c.volume != 1f || c.fadeInMs > 0L || c.fadeOutMs > 0L)) {
+        if (c.fadeInMs > 0L || c.fadeOutMs > 0L) {
+            l += StudioAudioProcessor(
+                totalDurationMs = c.outputMs,
+                baseVolume = c.volume,
+                fadeInMs = c.fadeInMs,
+                fadeOutMs = c.fadeOutMs
+            )
+        } else {
+            l += volumeProcessor(c.volume)
+        }
+    }
     return l
 }
 
@@ -319,18 +358,62 @@ fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().ap
     putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(v))
 }
 
+/**
+ * Evaluates a PiP track's active OverlaySettings at [presentationTimeUs] (timeline clock).
+ * Exposed as internal/public so unit tests can assert exact PiP position, scale, rotation,
+ * keyframe interpolation, and visibility windows.
+ */
+fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlaySettings {
+    val startUs = pip.offsetMs * 1000L
+    val durUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
+    val endUs = startUs + durUs
+    if (presentationTimeUs < startUs || presentationTimeUs > endUs) {
+        return OverlaySettings.Builder()
+            .setAlphaScale(0f)
+            .setScale(0.001f, 0.001f)
+            .build()
+    }
+    val frac = ((presentationTimeUs - startUs).toFloat() / durUs).coerceIn(0f, 1f)
+    val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
+    val x = (pip.x + (kf?.x ?: 0f)).coerceIn(-1.2f, 1.2f)
+    val y = (pip.y + (kf?.y ?: 0f)).coerceIn(-1.2f, 1.2f)
+    val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.05f, 2f)
+    val rot = pip.rotation + (kf?.rotation ?: 0f)
+    val alpha = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
+
+    return OverlaySettings.Builder()
+        .setOverlayFrameAnchor(0f, 0f)
+        .setBackgroundFrameAnchor(x, y)
+        .setScale(scale, scale)
+        .setRotationDegrees(rot)
+        .setAlphaScale(alpha)
+        .build()
+}
+
+/**
+ * Builds the complete Media3 Composition for export:
+ * - Supports multi-track Picture-in-Picture overlays via VideoCompositorSettings (topmost zIndex
+ *   first as inputId 0..K-1, main video sequence at inputId K, with transparent spacer PNGs so
+ *   every PiP sequence aligns accurately to [offsetMs] and matches [totalMs] without stalling).
+ * - Supports multiple independent Audio Studio tracks with fades, EQ, ducking, noise reduction,
+ *   voice enhancement, and volume automation.
+ */
 fun buildComposition(
     ctx: Context,
     clips: List<Clip>,
     presentation: Presentation,
+    outputWidth: Int,
+    outputHeight: Int,
     tracks: List<AudioTrack>,
+    pipClips: List<PipClip> = emptyList(),
     fps: Int = 0
 ): Composition {
-    val items = clips.map { c ->
+    val totalMs = clips.sumOf { it.outputMs }.coerceAtLeast(100L)
+    val mainItems = clips.map { c ->
         val builder = if (c.isImage) {
             EditedMediaItem.Builder(MediaItem.fromUri(c.uri))
                 .setDurationUs(c.trimmedMs * 1000L)
-                .setFrameRate(30)
+                .setFrameRate(if (fps > 0) fps else 30)
                 .setRemoveAudio(true)
         } else {
             val mi = MediaItem.Builder()
@@ -343,31 +426,168 @@ fun buildComposition(
                 ).build()
             EditedMediaItem.Builder(mi).setRemoveAudio(c.muted)
         }
-        builder.setEffects(Effects(buildAudioProcessors(c), buildVideoEffects(c, presentation, true, fps))).build()
+        builder.setEffects(Effects(buildAudioProcessors(c), buildVideoEffects(ctx, c, presentation, true, fps))).build()
     }
-    val sequences = mutableListOf(EditedMediaItemSequence(items))
+    val mainSequence = EditedMediaItemSequence(mainItems)
 
-    val totalMs = clips.sumOf { it.outputMs }
+    // Filter PiP tracks that overlap the main timeline and sort topmost zIndex first
+    // (DefaultVideoCompositor draws inputId descending so inputId=0 renders ON TOP).
+    val activePips = pipClips
+        .filter { it.offsetMs < totalMs && it.outputMs > 0L }
+        .sortedByDescending { it.zIndex }
+
+    val sequences = mutableListOf<EditedMediaItemSequence>()
+    val spacerUri by lazy { Uri.fromFile(makeTransparentPng(ctx)) }
+    val targetFps = if (fps > 0) fps else 30
+
+    for (pip in activePips) {
+        val pipSeqItems = mutableListOf<EditedMediaItem>()
+        if (pip.offsetMs > 0L) {
+            pipSeqItems += EditedMediaItem.Builder(MediaItem.fromUri(spacerUri))
+                .setDurationUs(pip.offsetMs * 1000L)
+                .setFrameRate(targetFps)
+                .setRemoveAudio(true)
+                .build()
+        }
+
+        val maxAllowedMs = (totalMs - pip.offsetMs).coerceAtLeast(100L)
+        val clampedEndMs = if (pip.isImage) {
+            minOf(pip.trimmedMs, maxAllowedMs)
+        } else {
+            minOf(pip.endMs, pip.startMs + (maxAllowedMs * pip.speed).toLong())
+        }
+
+        val pipVideoEffects = mutableListOf<Effect>()
+        if (!pip.isImage && pip.speed != 1f) pipVideoEffects += SpeedChangeEffect(pip.speed)
+        val pipFrameEffect = PipFrameGlEffect(
+            cornerRadius = pip.cornerRadius,
+            borderWidth = pip.borderWidth,
+            borderColor = pip.borderColor,
+            shadowEnabled = pip.shadowEnabled,
+            chromaKeyEnabled = pip.chromaKeyEnabled,
+            chromaKeyColor = pip.chromaKeyColor,
+            chromaKeyTolerance = pip.chromaKeyTolerance
+        )
+        if (!pipFrameEffect.isNoOp(pip.width, pip.height)) {
+            pipVideoEffects += pipFrameEffect
+        }
+        if (fps > 0) pipVideoEffects += FrameDropEffect.createDefaultFrameDropEffect(fps.toFloat())
+        pipVideoEffects += Presentation.createForWidthAndHeight(
+            outputWidth,
+            outputHeight,
+            Presentation.LAYOUT_SCALE_TO_FIT
+        )
+
+        val pipAudioProcs = mutableListOf<AudioProcessor>()
+        if (!pip.isImage && !pip.muted) {
+            if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
+            if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
+        }
+
+        val pipItemBuilder = if (pip.isImage) {
+            EditedMediaItem.Builder(MediaItem.fromUri(pip.uri))
+                .setDurationUs(clampedEndMs * 1000L)
+                .setFrameRate(targetFps)
+                .setRemoveAudio(true)
+        } else {
+            val mi = MediaItem.Builder()
+                .setUri(pip.uri)
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(pip.startMs)
+                        .setEndPositionMs(clampedEndMs.coerceAtLeast(pip.startMs + 100L))
+                        .build()
+                ).build()
+            EditedMediaItem.Builder(mi).setRemoveAudio(pip.muted)
+        }
+        pipSeqItems += pipItemBuilder
+            .setEffects(Effects(pipAudioProcs, pipVideoEffects))
+            .build()
+
+        val actualPipOutMs = if (pip.isImage) clampedEndMs else ((clampedEndMs - pip.startMs) / pip.speed).toLong()
+        val trailingMs = totalMs - (pip.offsetMs + actualPipOutMs)
+        if (trailingMs > 50L) {
+            pipSeqItems += EditedMediaItem.Builder(MediaItem.fromUri(spacerUri))
+                .setDurationUs(trailingMs * 1000L)
+                .setFrameRate(targetFps)
+                .setRemoveAudio(true)
+                .build()
+        }
+        sequences += EditedMediaItemSequence(pipSeqItems)
+    }
+
+    // Main video sequence placed after PiP sequences so PiP renders ON TOP in DefaultVideoCompositor
+    sequences += mainSequence
+
+    // Collect voiceover windows for automatic audio ducking on music tracks
+    val duckWindows = tracks
+        .filter { it.isVoiceover }
+        .map { vo ->
+            val len = if (vo.durationMs > 0L) vo.durationMs else totalMs
+            DuckWindow(vo.offsetMs, (vo.offsetMs + len).coerceAtMost(totalMs))
+        }
+
     var loopUsed = false
     for (t in tracks) {
         if (t.offsetMs >= totalMs) continue
         val audioItems = mutableListOf<EditedMediaItem>()
         if (t.offsetMs > 0L) {
             audioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, t.offsetMs))))
-                .setRemoveVideo(true).build()
+                .setRemoveVideo(true)
+                .build()
         }
         val loop = t.loop && t.offsetMs == 0L && !loopUsed
         if (loop) loopUsed = true
+
+        val availableWindow = (totalMs - t.offsetMs).coerceAtLeast(100L)
+        val explicitEnd = if (t.trimEndMs > t.trimStartMs) minOf(t.trimEndMs, t.trimStartMs + availableWindow) else t.trimStartMs + availableWindow
         val clipping = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(t.trimStartMs)
-        if (!loop) clipping.setEndPositionMs(t.trimStartMs + (totalMs - t.offsetMs))
+        if (!loop) clipping.setEndPositionMs(explicitEnd)
         val mi = MediaItem.Builder().setUri(t.uri).setClippingConfiguration(clipping.build()).build()
+
+        val trackDurMs = if (loop) totalMs else (explicitEnd - t.trimStartMs).coerceAtLeast(100L)
+        val studioProc = StudioAudioProcessor(
+            totalDurationMs = trackDurMs,
+            baseVolume = t.volume,
+            fadeInMs = t.fadeInMs,
+            fadeOutMs = t.fadeOutMs + t.crossfadeMs,
+            noiseReduction = t.noiseReduction,
+            voiceEnhance = t.voiceEnhance,
+            duckingAmount = if (t.isVoiceover) 0f else t.duckingAmount,
+            duckWindows = if (t.isVoiceover) emptyList() else duckWindows,
+            eqBassDb = t.eqBassDb,
+            eqMidDb = t.eqMidDb,
+            eqTrebleDb = t.eqTrebleDb,
+            volumePoints = t.volumePoints
+        )
+        val procs: List<AudioProcessor> = when {
+            !studioProc.isNoOp() -> listOf(studioProc)
+            t.volume != 1f -> listOf(volumeProcessor(t.volume))
+            else -> emptyList()
+        }
         audioItems += EditedMediaItem.Builder(mi)
             .setRemoveVideo(true)
-            .setEffects(Effects(if (t.volume != 1f) listOf(volumeProcessor(t.volume)) else emptyList(), emptyList()))
+            .setEffects(Effects(procs, emptyList()))
             .build()
         sequences += EditedMediaItemSequence(audioItems, loop)
     }
-    return Composition.Builder(sequences)
+
+    val compBuilder = Composition.Builder(sequences)
         .experimentalSetForceAudioTrack(true)
-        .build()
+
+    if (activePips.isNotEmpty()) {
+        compBuilder.setVideoCompositorSettings(object : VideoCompositorSettings {
+            override fun getOutputSize(inputSizes: List<Size>): Size = Size(outputWidth, outputHeight)
+
+            override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
+                return if (inputId in activePips.indices) {
+                    evaluatePipOverlaySettings(activePips[inputId], presentationTimeUs)
+                } else {
+                    OverlaySettings.Builder().build()
+                }
+            }
+        })
+    }
+
+    return compBuilder.build()
 }

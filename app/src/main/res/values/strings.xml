@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Video Editor</string>
+    <string name="export_notification_title">Video Editor</string>
+    <string name="export_in_progress">Exporting video…</string>
+    <string name="export_complete">Your video is saved in Movies/VideoEditor</string>
+</resources>

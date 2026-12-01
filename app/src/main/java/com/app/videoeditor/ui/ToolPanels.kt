@@ -1,0 +1,565 @@
+package com.app.videoeditor.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.app.videoeditor.CaptionTemplate
+import com.app.videoeditor.Clip
+import com.app.videoeditor.EditorViewModel
+import com.app.videoeditor.FONT_LABELS
+import com.app.videoeditor.MaskShape
+import com.app.videoeditor.TextAnim
+import com.app.videoeditor.fmt
+import com.app.videoeditor.ui.theme.StudioAccentAmber
+import com.app.videoeditor.ui.theme.StudioBorder
+import com.app.videoeditor.ui.theme.StudioDanger
+import com.app.videoeditor.ui.theme.StudioPipCoral
+import com.app.videoeditor.ui.theme.StudioPrimary
+import com.app.videoeditor.ui.theme.StudioSurfaceElevated
+import com.app.videoeditor.ui.theme.StudioTextSecondary
+import java.util.Locale
+
+private val paletteColors = listOf(
+    0xFFFFFFFF.toInt(), 0xFFFFE600.toInt(), 0xFFFF3B30.toInt(), 0xFF00E5FF.toInt(),
+    0xFF34C759.toInt(), 0xFFFF2D95.toInt(), 0xFF5B8CFF.toInt(), 0xFF000000.toInt()
+)
+
+private val chromaColors = listOf(
+    0xFF00FF00.toInt() to "Green",
+    0xFF0044FF.toInt() to "Blue",
+    0xFF000000.toInt() to "Black"
+)
+
+fun f2(v: Float) = String.format(Locale.US, "%.2f", v)
+
+@Composable
+fun Slide(label: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, onChange: (Float) -> Unit) {
+    Column(Modifier.padding(vertical = 2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(shown, style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+        }
+        Slider(value = value.coerceIn(range), onValueChange = onChange, valueRange = range)
+    }
+}
+
+// =====================================================================
+// PiP Studio Panel (Multi-track PiP preview + export compositing)
+// =====================================================================
+@Composable
+fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
+    var kfSel by remember { mutableIntStateOf(0) }
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Button(
+            onClick = onPickPip,
+            modifier = Modifier.testTag("pip_add_button")
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Add PiP")
+        }
+        vm.pipClips.sortedByDescending { it.zIndex }.forEach { p ->
+            FilterChip(
+                selected = p.id == vm.selectedPipId,
+                onClick = { vm.selectedPipId = p.id; vm.applyPipPreview(p) },
+                label = { Text("L${p.zIndex} ${p.label.take(10)}") }
+            )
+        }
+    }
+
+    val pip = vm.selectedPip
+    if (pip == null) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Add up to 4 PiP video or photo overlays. Drag directly on the canvas to position — PiP layers are composited into the exported MP4 with borders, shadows, rounded corners, and keyframes.",
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary
+        )
+        return
+    }
+    val pid = pip.id
+    val totalSec = (vm.totalMs / 1000f).coerceAtLeast(1f)
+    val srcSec = (pip.durationMs / 1000f).coerceAtLeast(1f)
+
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        AssistChip(onClick = { vm.reorderPipLayer(pid, true) }, label = { Text("Front") }, leadingIcon = { Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(16.dp)) })
+        AssistChip(onClick = { vm.reorderPipLayer(pid, false) }, label = { Text("Back") }, leadingIcon = { Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp)) })
+        AssistChip(onClick = { vm.duplicatePip(pid) }, label = { Text("Duplicate") }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(14.dp)) })
+        AssistChip(onClick = { vm.deletePip(pid) }, label = { Text("Delete") }, leadingIcon = { Icon(Icons.Rounded.Delete, null, Modifier.size(14.dp), tint = StudioDanger) })
+    }
+
+    Slide("Scale", pip.scale, 0.15f..1.0f, "${(pip.scale * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(scale = v) } }
+    Slide("Position X", pip.x, -0.9f..0.9f, f2(pip.x)) { v -> vm.updatePip(pid) { it.copy(x = v) } }
+    Slide("Position Y", pip.y, -0.9f..0.9f, f2(pip.y)) { v -> vm.updatePip(pid) { it.copy(y = v) } }
+    Slide("Rotation", pip.rotation, -180f..180f, "${pip.rotation.toInt()}°") { v -> vm.updatePip(pid) { it.copy(rotation = v) } }
+    Slide("Opacity", pip.opacity, 0.05f..1f, "${(pip.opacity * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(opacity = v) } }
+
+    Text("Timing & Trim", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+    Slide("Start on timeline", pip.offsetMs / 1000f, 0f..totalSec, "${String.format(Locale.US, "%.1fs", pip.offsetMs / 1000f)}") { v ->
+        vm.updatePip(pid) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
+    }
+    if (!pip.isImage) {
+        Slide("Trim start", pip.startMs / 1000f, 0f..(srcSec - 0.5f).coerceAtLeast(0.5f), "${String.format(Locale.US, "%.1fs", pip.startMs / 1000f)}") { v ->
+            val ms = (v * 1000f).toLong()
+            vm.updatePip(pid) { it.copy(startMs = ms.coerceIn(0L, it.endMs - 300L)) }
+        }
+        Slide("Trim end", pip.endMs / 1000f, 0.5f..srcSec, "${String.format(Locale.US, "%.1fs", pip.endMs / 1000f)}") { v ->
+            val ms = (v * 1000f).toLong()
+            vm.updatePip(pid) { it.copy(endMs = ms.coerceIn(it.startMs + 300L, it.durationMs)) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Mute PiP audio", Modifier.weight(1f))
+            Switch(checked = pip.muted, onCheckedChange = { m -> vm.updatePip(pid) { it.copy(muted = m) } })
+        }
+        if (!pip.muted) {
+            Slide("PiP volume", pip.volume, 0f..2f, "${(pip.volume * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(volume = v) } }
+        }
+    }
+
+    Text("Frame Style (Border, Corners, Shadow)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+    Slide("Rounded corners", pip.cornerRadius, 0f..0.45f, "${(pip.cornerRadius * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(cornerRadius = v) } }
+    Slide("Border width", pip.borderWidth, 0f..0.06f, "${(pip.borderWidth * 1000).toInt()}") { v -> vm.updatePip(pid) { it.copy(borderWidth = v) } }
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        paletteColors.forEach { col ->
+            Box(
+                Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Color(col))
+                    .border(BorderStroke(if (pip.borderColor == col) 2.5.dp else 1.dp, if (pip.borderColor == col) StudioPipCoral else StudioBorder), CircleShape)
+                    .clickable { vm.updatePip(pid) { it.copy(borderColor = col) } }
+            )
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Drop shadow", Modifier.weight(1f))
+        Switch(checked = pip.shadowEnabled, onCheckedChange = { s -> vm.updatePip(pid) { it.copy(shadowEnabled = s) } })
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("PiP Chroma Key (Green Screen)", Modifier.weight(1f))
+        Switch(checked = pip.chromaKeyEnabled, onCheckedChange = { ck -> vm.updatePip(pid) { it.copy(chromaKeyEnabled = ck) } })
+    }
+
+    Text("PiP Keyframes", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = {
+            val nextT = if (pip.keyframes.isEmpty()) 0f else minOf(1f, pip.keyframes.maxOf { it.t } + 0.33f)
+            vm.addPipKeyframe(pid, nextT)
+            kfSel = pip.keyframes.size
+        }) { Text("Add PiP Keyframe") }
+        pip.keyframes.forEachIndexed { idx, kf ->
+            FilterChip(
+                selected = idx == kfSel.coerceIn(0, pip.keyframes.lastIndex),
+                onClick = { kfSel = idx },
+                label = { Text("${(kf.t * 100).toInt()}%") }
+            )
+        }
+    }
+    if (pip.keyframes.isNotEmpty()) {
+        val idx = kfSel.coerceIn(0, pip.keyframes.lastIndex)
+        val kf = pip.keyframes[idx]
+        Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(t = v) } }
+        Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x)) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(x = v) } }
+        Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y)) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(y = v) } }
+        Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(scale = v) } }
+        Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(opacity = v) } }
+        OutlinedButton(onClick = { vm.deletePipKeyframe(pid, idx); kfSel = 0 }) { Text("Delete PiP Keyframe") }
+    }
+}
+
+// =====================================================================
+// Advanced GL Effects, LUT, Chroma Key & Masking Panel
+// =====================================================================
+@Composable
+fun EffectsPanel(vm: EditorViewModel, c: Clip, onImportLut: () -> Unit) {
+    val id = c.id
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = onImportLut, modifier = Modifier.testTag("import_lut_button")) {
+            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(c.lutName?.let { "LUT: $it" } ?: "Import .cube LUT")
+        }
+        if (c.lutPath != null) {
+            OutlinedButton(onClick = { vm.update(id) { it.copy(lutPath = null, lutName = null) } }) { Text("Clear LUT") }
+        }
+    }
+    if (c.lutPath != null) {
+        Slide("LUT intensity", c.lutIntensity, 0f..1f, "${(c.lutIntensity * 100).toInt()}%") { v ->
+            vm.update(id) { it.copy(lutIntensity = v) }
+        }
+    }
+
+    Slide("Blur", c.blur, 0f..1f, "${(c.blur * 100).toInt()}%") { v -> vm.update(id) { it.copy(blur = v) } }
+    Slide("Sharpen", c.sharpen, 0f..1f, "${(c.sharpen * 100).toInt()}%") { v -> vm.update(id) { it.copy(sharpen = v) } }
+    Slide("Bloom / Glow", c.glow, 0f..1f, "${(c.glow * 100).toInt()}%") { v -> vm.update(id) { it.copy(glow = v) } }
+    Slide("Vignette", c.vignette, 0f..1f, "${(c.vignette * 100).toInt()}%") { v -> vm.update(id) { it.copy(vignette = v) } }
+    Slide("Shadows", c.shadows, -1f..1f, f2(c.shadows)) { v -> vm.update(id) { it.copy(shadows = v) } }
+    Slide("Highlights", c.highlights, -1f..1f, f2(c.highlights)) { v -> vm.update(id) { it.copy(highlights = v) } }
+
+    Text("Masking", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MaskShape.values().forEach { ms ->
+            FilterChip(selected = c.maskShape == ms, onClick = { vm.update(id) { it.copy(maskShape = ms) } }, label = { Text(ms.label) })
+        }
+    }
+    if (c.maskShape != MaskShape.None) {
+        Slide("Mask feather", c.maskFeather, 0.01f..0.25f, "${(c.maskFeather * 100).toInt()}%") { v ->
+            vm.update(id) { it.copy(maskFeather = v) }
+        }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Chroma Key (Green/Blue Screen)", Modifier.weight(1f))
+        Switch(checked = c.chromaKeyEnabled, onCheckedChange = { on -> vm.update(id) { it.copy(chromaKeyEnabled = on) } })
+    }
+    if (c.chromaKeyEnabled) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            chromaColors.forEach { (col, name) ->
+                FilterChip(
+                    selected = c.chromaKeyColor == col,
+                    onClick = { vm.update(id) { it.copy(chromaKeyColor = col) } },
+                    label = { Text(name) }
+                )
+            }
+        }
+        Slide("Key tolerance", c.chromaKeyTolerance, 0.1f..0.75f, "${(c.chromaKeyTolerance * 100).toInt()}%") { v ->
+            vm.update(id) { it.copy(chromaKeyTolerance = v) }
+        }
+    }
+}
+
+// =====================================================================
+// Text, Captions, Speech Recognition & SRT Panel
+// =====================================================================
+@Composable
+fun TextAndCaptionsPanel(
+    vm: EditorViewModel,
+    c: Clip,
+    onDictateCaption: () -> Unit,
+    onImportSrt: () -> Unit,
+    onExportSrt: () -> Unit
+) {
+    val sel = c.layers.firstOrNull { it.id == vm.selectedLayerId }
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Button(onClick = { vm.addLayer("Your text", 1f, 0.6f) }, modifier = Modifier.testTag("add_text_button")) {
+            Text("+ Text")
+        }
+        AssistChip(
+            onClick = onDictateCaption,
+            label = { Text("Speech Caption") },
+            leadingIcon = { Icon(Icons.Rounded.Mic, null, Modifier.size(16.dp)) }
+        )
+        AssistChip(
+            onClick = onImportSrt,
+            label = { Text("Import SRT") },
+            leadingIcon = { Icon(Icons.Rounded.FileUpload, null, Modifier.size(16.dp)) }
+        )
+        AssistChip(
+            onClick = onExportSrt,
+            label = { Text("Export SRT") },
+            leadingIcon = { Icon(Icons.Rounded.FileDownload, null, Modifier.size(16.dp)) }
+        )
+    }
+
+    if (c.layers.isNotEmpty()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            c.layers.forEach { l ->
+                FilterChip(
+                    selected = l.id == vm.selectedLayerId,
+                    onClick = { vm.selectedLayerId = l.id },
+                    label = { Text(l.text.take(12).ifBlank { "…" }) }
+                )
+            }
+        }
+    }
+
+    if (sel == null) {
+        Text("Add text, dictate a live speech caption, or import an .srt subtitle file.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+        return
+    }
+    val lid = sel.id
+    OutlinedTextField(
+        value = sel.text,
+        onValueChange = { t -> vm.updateLayer(lid) { it.copy(text = t) } },
+        label = { Text("Caption / Text") },
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        singleLine = false,
+        maxLines = 2
+    )
+
+    Text("Caption template", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        CaptionTemplate.values().forEach { tpl ->
+            FilterChip(selected = sel.template == tpl, onClick = { vm.updateLayer(lid) { it.copy(template = tpl) } }, label = { Text(tpl.label) })
+        }
+    }
+
+    Slide("Size", sel.scale, 0.3f..3.5f, "${String.format(Locale.US, "%.1f", sel.scale)}x") { v -> vm.updateLayer(lid) { it.copy(scale = v) } }
+    Slide("Horizontal X", sel.x, -0.9f..0.9f, f2(sel.x)) { v -> vm.updateLayer(lid) { it.copy(x = v) } }
+    Slide("Vertical Y", sel.y, -0.9f..0.9f, f2(sel.y)) { v -> vm.updateLayer(lid) { it.copy(y = v) } }
+    Slide("Outline width", sel.outlineWidth, 0f..10f, "${sel.outlineWidth.toInt()} px") { v -> vm.updateLayer(lid) { it.copy(outlineWidth = v) } }
+
+    val secs = c.outputMs / 1000f
+    Slide("Show from", sel.startFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.startFrac * secs)}") { v ->
+        vm.updateLayer(lid) { it.copy(startFrac = minOf(v, it.endFrac - 0.05f).coerceAtLeast(0f)) }
+    }
+    Slide("Show until", sel.endFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.endFrac * secs)}") { v ->
+        vm.updateLayer(lid) { it.copy(endFrac = maxOf(v, it.startFrac + 0.05f).coerceAtMost(1f)) }
+    }
+
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        TextAnim.values().forEach { a ->
+            FilterChip(selected = sel.anim == a, onClick = { vm.updateLayer(lid) { it.copy(anim = a) } }, label = { Text(a.label) })
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        paletteColors.forEach { col ->
+            Box(
+                Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Color(col))
+                    .border(BorderStroke(if (sel.color == col) 2.5.dp else 1.dp, if (sel.color == col) StudioPrimary else StudioBorder), CircleShape)
+                    .clickable { vm.updateLayer(lid) { it.copy(color = col) } }
+            )
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(selected = sel.bold, onClick = { vm.updateLayer(lid) { it.copy(bold = !it.bold) } }, label = { Text("Bold") })
+        FilterChip(selected = sel.background, onClick = { vm.updateLayer(lid) { it.copy(background = !it.background) } }, label = { Text("Box") })
+        FilterChip(selected = sel.shadowEnabled, onClick = { vm.updateLayer(lid) { it.copy(shadowEnabled = !it.shadowEnabled) } }, label = { Text("Shadow") })
+        FONT_LABELS.forEachIndexed { i, n ->
+            FilterChip(selected = sel.font == i, onClick = { vm.updateLayer(lid) { it.copy(font = i) } }, label = { Text(n) })
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    OutlinedButton(onClick = { vm.deleteLayer(lid) }) { Text("Delete layer") }
+}
+
+// =====================================================================
+// Audio Studio Panel (Multi-track, Fades, Ducking, EQ, Noise, Automation)
+// =====================================================================
+@Composable
+fun AudioStudioPanel(vm: EditorViewModel, pickAudio: () -> Unit, record: () -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Button(onClick = pickAudio, modifier = Modifier.testTag("add_audio_button")) { Text("+ Music / SFX") }
+        Button(
+            onClick = { if (vm.recording) vm.stopVoice() else record() },
+            colors = ButtonDefaults.buttonColors(containerColor = if (vm.recording) StudioDanger else StudioPrimary)
+        ) {
+            Icon(if (vm.recording) Icons.Rounded.Stop else Icons.Rounded.Mic, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(if (vm.recording) "Stop Voice" else "Record Voice")
+        }
+    }
+
+    val total = (vm.totalMs / 1000f).coerceAtLeast(1f)
+    vm.audioTracks.forEach { t ->
+        val dur = (vm.waves[t.uri.toString()]?.size ?: 0) * 0.1f
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(StudioSurfaceElevated)
+                .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+                .padding(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    (if (t.isVoiceover) "[Voice] " else "") + t.name,
+                    Modifier.weight(1f),
+                    maxLines = 1,
+                    fontWeight = FontWeight.SemiBold
+                )
+                TextButton(onClick = { vm.removeAudio(t.id) }) { Text("Remove", color = StudioDanger) }
+            }
+            Slide("Volume", t.volume, 0f..2f, "${(t.volume * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(volume = v) } }
+            Slide("Starts at", t.offsetMs / 1000f, 0f..total, "${String.format(Locale.US, "%.1fs", t.offsetMs / 1000f)}") { v ->
+                vm.updateAudio(t.id) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
+            }
+            if (dur > 2f) {
+                Slide("Trim start", t.trimStartMs / 1000f, 0f..(dur - 1f), "${String.format(Locale.US, "%.1fs", t.trimStartMs / 1000f)}") { v ->
+                    vm.updateAudio(t.id) { it.copy(trimStartMs = (v * 10).toLong() * 100L) }
+                }
+            }
+            Slide("Fade in", t.fadeInMs.toFloat(), 0f..3000f, "${t.fadeInMs} ms") { v -> vm.updateAudio(t.id) { it.copy(fadeInMs = (v / 50f).toLong() * 50L) } }
+            Slide("Fade out / Crossfade", t.fadeOutMs.toFloat(), 0f..3000f, "${t.fadeOutMs} ms") { v -> vm.updateAudio(t.id) { it.copy(fadeOutMs = (v / 50f).toLong() * 50L) } }
+            Slide("Noise reduction", t.noiseReduction, 0f..1f, "${(t.noiseReduction * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(noiseReduction = v) } }
+            if (!t.isVoiceover) {
+                Slide("Auto-duck under voice", t.duckingAmount, 0f..0.85f, "${(t.duckingAmount * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(duckingAmount = v) } }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Voice enhancement (EQ + limiter)", Modifier.weight(1f))
+                Switch(checked = t.voiceEnhance, onCheckedChange = { ve -> vm.updateAudio(t.id) { it.copy(voiceEnhance = ve) } })
+            }
+            Slide("EQ Bass (120Hz)", t.eqBassDb, -12f..12f, "${t.eqBassDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqBassDb = v) } }
+            Slide("EQ Mid (1kHz)", t.eqMidDb, -12f..12f, "${t.eqMidDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqMidDb = v) } }
+            Slide("EQ Treble (6kHz)", t.eqTrebleDb, -12f..12f, "${t.eqTrebleDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqTrebleDb = v) } }
+
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AssistChip(
+                    onClick = {
+                        val frac = (vm.currentProjectCursorMs().toFloat() / vm.totalMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                        vm.addAudioVolumePoint(t.id, frac, t.volume)
+                    },
+                    label = { Text("+ Volume Key (${t.volumePoints.size})") }
+                )
+                if (t.volumePoints.isNotEmpty()) {
+                    AssistChip(onClick = { vm.updateAudio(t.id) { it.copy(volumePoints = emptyList()) } }, label = { Text("Clear automation") })
+                }
+            }
+            if (t.offsetMs == 0L) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Loop track", Modifier.weight(1f))
+                    Switch(checked = t.loop, onCheckedChange = { l -> vm.updateAudio(t.id) { it.copy(loop = l) } })
+                }
+            }
+        }
+    }
+    if (vm.audioTracks.isEmpty()) {
+        Text("No audio tracks yet. Add up to 6 independent music, SFX, or voiceover tracks.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+    }
+}
+
+// =====================================================================
+// Smart Analysis (100% On-Device) + Optional AI Assistant Panel
+// =====================================================================
+@Composable
+fun SmartAiPanel(vm: EditorViewModel, c: Clip?) {
+    Text("On-Device Smart Tools (100% Offline)", style = MaterialTheme.typography.titleMedium)
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AssistChip(onClick = { vm.runSilenceDetection() }, enabled = c != null && !vm.aiBusy, label = { Text("Detect Silences") })
+        AssistChip(onClick = { vm.runSceneDetection() }, enabled = c != null && !vm.aiBusy, label = { Text("Detect Scenes") })
+        AssistChip(onClick = { vm.runHighlightDetection() }, enabled = c != null && !vm.aiBusy, label = { Text("Find Highlights") })
+        AssistChip(onClick = { vm.applySmartVerticalReframe() }, enabled = c != null && !vm.aiBusy, label = { Text("Smart 9:16 Reframe") })
+    }
+
+    if (vm.aiBusy) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("Analyzing media…", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+        }
+    }
+
+    if (vm.detectedSilences.isNotEmpty()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${vm.detectedSilences.size} silence(s) found", style = MaterialTheme.typography.bodySmall, color = StudioAccentAmber)
+            Button(onClick = { vm.applyRemoveSilences() }) { Text("Cut Silences") }
+        }
+    }
+    if (vm.detectedSceneCuts.isNotEmpty()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${vm.detectedSceneCuts.size} scene cut(s) found", style = MaterialTheme.typography.bodySmall, color = StudioAccentAmber)
+            Button(onClick = { vm.applySplitAtSceneCuts() }) { Text("Auto-Split Scenes") }
+        }
+    }
+    if (vm.detectedHighlights.isNotEmpty() && c != null) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            vm.detectedHighlights.forEach { h ->
+                AssistChip(
+                    onClick = { vm.scrubTo(c, (h.timeMs - c.startMs).coerceIn(0L, c.trimmedMs)) },
+                    label = { Text("${fmt(h.timeMs)} (${h.label})") }
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = StudioPrimary, modifier = Modifier.size(16.dp))
+        Text("AI Assistant Suggestions", style = MaterialTheme.typography.titleMedium)
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AssistChip(onClick = { vm.requestAiEdits() }, enabled = !vm.aiBusy, label = { Text("Edit Tips") })
+        AssistChip(onClick = { vm.requestAiTitles() }, enabled = !vm.aiBusy, label = { Text("Title Ideas") })
+        AssistChip(onClick = { vm.requestAiClipOrder() }, enabled = !vm.aiBusy, label = { Text("Clip Order") })
+        AssistChip(onClick = { vm.requestAiTranslateSubtitles("Spanish") }, enabled = !vm.aiBusy, label = { Text("Translate Captions (ES)") })
+    }
+
+    vm.aiResponse?.let { resp ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(StudioSurfaceElevated)
+                .border(1.dp, StudioBorder, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(resp.title, style = MaterialTheme.typography.titleMedium, color = StudioPrimary)
+            resp.notice?.let { note ->
+                Text(note, style = MaterialTheme.typography.bodySmall, color = StudioAccentAmber)
+            }
+            resp.items.forEach { line ->
+                Text("• $line", style = MaterialTheme.typography.bodySmall, color = Color.White)
+            }
+        }
+    }
+}

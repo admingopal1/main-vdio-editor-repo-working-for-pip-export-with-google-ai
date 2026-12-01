@@ -13,26 +13,30 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Keeps the app process alive (and shows progress) while a video is exporting,
- * so the export survives when the user switches apps or the screen turns off.
- * The actual export runs in EditorViewModel; this service only hosts the notification.
+ * Keeps the app process alive and shows live progress while exporting in the background.
+ * Uses FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING on Android 15+ (API 35) and DATA_SYNC on older APIs.
  */
 class ExportService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel(this)
-        val n = build(this, 0, "Exporting video…")
+        val n = build(this, 0, getString(R.string.export_in_progress))
         try {
             if (Build.VERSION.SDK_INT >= 35) {
                 startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
             } else {
                 startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        super.onDestroy()
     }
 
     companion object {
@@ -43,47 +47,50 @@ class ExportService : Service() {
         private fun ensureChannel(ctx: Context) {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(CHANNEL) == null) {
-                nm.createNotificationChannel(NotificationChannel(CHANNEL, "Video export", NotificationManager.IMPORTANCE_LOW))
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL, "Video export", NotificationManager.IMPORTANCE_LOW)
+                )
             }
         }
 
         private fun build(ctx: Context, percent: Int, text: String): Notification =
             NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Video Editor")
+                .setContentTitle(ctx.getString(R.string.export_notification_title))
                 .setContentText(text)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setProgress(100, percent, false)
+                .setProgress(100, percent.coerceIn(0, 100), false)
                 .build()
 
         fun start(ctx: Context) {
-            try { ContextCompat.startForegroundService(ctx, Intent(ctx, ExportService::class.java)) } catch (e: Exception) { }
+            runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, ExportService::class.java)) }
         }
 
-        fun progress(ctx: Context, percent: Int) {
-            try {
+        fun progress(ctx: Context, percent: Int, detail: String? = null) {
+            runCatching {
                 val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(ID, build(ctx, percent, "Exporting… $percent%"))
-            } catch (e: Exception) { }
+                val msg = detail ?: "Exporting… ${percent.coerceIn(0, 100)}%"
+                nm.notify(ID, build(ctx, percent, msg))
+            }
         }
 
         fun stop(ctx: Context, finishedText: String? = null) {
-            try { ctx.stopService(Intent(ctx, ExportService::class.java)) } catch (e: Exception) { }
+            runCatching { ctx.stopService(Intent(ctx, ExportService::class.java)) }
             if (finishedText != null) {
-                try {
+                runCatching {
                     ensureChannel(ctx)
                     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(
                         DONE_ID,
                         NotificationCompat.Builder(ctx, CHANNEL)
                             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                            .setContentTitle("Video Editor")
+                            .setContentTitle(ctx.getString(R.string.export_notification_title))
                             .setContentText(finishedText)
                             .setAutoCancel(true)
                             .build()
                     )
-                } catch (e: Exception) { }
+                }
             }
         }
     }
