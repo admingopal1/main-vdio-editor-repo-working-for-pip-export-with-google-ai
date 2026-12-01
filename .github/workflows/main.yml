@@ -2,7 +2,12 @@ name: Build Android APK
 on:
   push:
     branches: [main, master]
-    paths: ['android/**', '.github/workflows/main.yml']
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/main.yml'
   workflow_dispatch:
 jobs:
   build:
@@ -12,9 +17,6 @@ jobs:
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
       KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-    defaults:
-      run:
-        working-directory: android
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -24,6 +26,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+      - name: Decode debug keystore
+        if: hashFiles('debug.keystore') == '' && hashFiles('debug.keystore.base64') != ''
+        run: tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
       - name: Decode signing key
         if: env.KS != ''
         run: |
@@ -34,14 +39,18 @@ jobs:
       - name: Build signed release (APK + AAB)
         if: env.KS != ''
         run: gradle assembleRelease bundleRelease --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
         with:
           name: VideoEditor-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-      - uses: actions/upload-artifact@v4
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Upload release artifacts
         if: env.KS != ''
+        uses: actions/upload-artifact@v4
         with:
           name: VideoEditor-release
           path: |
-            android/app/build/outputs/apk/release/*.apk
-            android/app/build/outputs/bundle/release/*.aab
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
