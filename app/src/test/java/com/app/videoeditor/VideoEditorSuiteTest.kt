@@ -37,6 +37,15 @@ class VideoEditorSuiteTest {
     }
 
     @Test
+    fun mainActivityLaunch_completesWithoutSnapshotIllegalState() {
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup()
+        Thread.sleep(200)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertNotNull(controller.get())
+        controller.pause().stop().destroy()
+    }
+
+    @Test
     fun modelSerialization_roundTripsClipPipAudioKeyframesAndCaptions() {
         val layer = TextLayer(
             id = 10L,
@@ -477,5 +486,616 @@ class VideoEditorSuiteTest {
             vm.pipPlayer.release()
         }
     }
+
+    @Test
+    fun schemaV2AndBezierKeyframes_roundTripAndInterpolateCorrectly() {
+        val layer = TextLayer(
+            id = 55L,
+            text = "Title\nSubtitle",
+            color = 0xFFFF0000.toInt(),
+            letterSpacing = 0.15f,
+            lineSpacing = 1.4f,
+            alignment = 2,
+            rotation = -15f,
+            gradientEndColor = 0xFF00FFFF.toInt()
+        )
+        val clip = Clip(
+            id = 77L,
+            uri = Uri.parse("content://media/video/77"),
+            durationMs = 10_000L,
+            width = 1920,
+            height = 1080,
+            exposure = 0.4f,
+            whites = 0.2f,
+            blacks = -0.3f,
+            vibrance = 0.5f,
+            tint = -0.25f,
+            gamma = 1.3f,
+            grain = 0.35f,
+            colorFade = 0.2f,
+            chromaticAberration = 0.4f,
+            pixelation = 0.15f,
+            glitch = 0.3f,
+            lightLeak = 0.6f,
+            posterize = 0.25f,
+            maskShape = MaskShape.LinearGrad,
+            maskInverted = true,
+            maskExpansion = 0.12f,
+            transitionType = TransitionType.SpinIn,
+            transitionMs = 600L,
+            layers = listOf(layer),
+            keyframes = listOf(
+                Keyframe(0f, x = -0.5f, ease = Ease.Bezier, cx1 = 0.1f, cy1 = 0.9f, cx2 = 0.2f, cy2 = 1f),
+                Keyframe(1f, x = 0.5f, ease = Ease.Bezier)
+            )
+        )
+        val restored = clipFromJson(clip.toJson())
+        assertEquals(clip.exposure, restored.exposure, 0.001f)
+        assertEquals(clip.whites, restored.whites, 0.001f)
+        assertEquals(clip.blacks, restored.blacks, 0.001f)
+        assertEquals(clip.vibrance, restored.vibrance, 0.001f)
+        assertEquals(clip.tint, restored.tint, 0.001f)
+        assertEquals(clip.gamma, restored.gamma, 0.001f)
+        assertEquals(clip.grain, restored.grain, 0.001f)
+        assertEquals(clip.colorFade, restored.colorFade, 0.001f)
+        assertEquals(clip.chromaticAberration, restored.chromaticAberration, 0.001f)
+        assertEquals(clip.pixelation, restored.pixelation, 0.001f)
+        assertEquals(clip.glitch, restored.glitch, 0.001f)
+        assertEquals(clip.lightLeak, restored.lightLeak, 0.001f)
+        assertEquals(clip.posterize, restored.posterize, 0.001f)
+        assertEquals(MaskShape.LinearGrad, restored.maskShape)
+        assertTrue(restored.maskInverted)
+        assertEquals(0.12f, restored.maskExpansion, 0.001f)
+        assertEquals(TransitionType.SpinIn, restored.transitionType)
+
+        val restoredLayer = restored.layers.first()
+        assertEquals(0.15f, restoredLayer.letterSpacing, 0.001f)
+        assertEquals(1.4f, restoredLayer.lineSpacing, 0.001f)
+        assertEquals(2, restoredLayer.alignment)
+        assertEquals(-15f, restoredLayer.rotation, 0.001f)
+        assertEquals(0xFF00FFFF.toInt(), restoredLayer.gradientEndColor)
+
+        val audio = AudioTrack(
+            id = 88L,
+            uri = Uri.parse("content://media/audio/88"),
+            name = "SFX",
+            muted = true,
+            solo = true,
+            pitch = 1.25f,
+            speed = 1.1f,
+            pan = -0.6f,
+            echoAmount = 0.45f,
+            delayMs = 120L
+        )
+        val restoredAudio = audioFromJson(audio.toJson())
+        assertTrue(restoredAudio.muted)
+        assertTrue(restoredAudio.solo)
+        assertEquals(1.25f, restoredAudio.pitch, 0.001f)
+        assertEquals(1.1f, restoredAudio.speed, 0.001f)
+        assertEquals(-0.6f, restoredAudio.pan, 0.001f)
+        assertEquals(0.45f, restoredAudio.echoAmount, 0.001f)
+        assertEquals(120L, restoredAudio.delayMs)
+
+        // Cubic Bezier curve check: ease-out curve (cx1=0.1, cy1=0.9, cx2=0.2, cy2=1.0) rises above linear 0.5
+        assertEquals(0f, evalCubicBezier(0f, 0.1f, 0.9f, 0.2f, 1f), 0.001f)
+        assertEquals(1f, evalCubicBezier(1f, 0.1f, 0.9f, 0.2f, 1f), 0.001f)
+        val midBezier = evalCubicBezier(0.5f, 0.1f, 0.9f, 0.2f, 1f)
+        assertTrue("Expected ease-out Bezier > 0.7 at t=0.5, got $midBezier", midBezier > 0.7f)
+        val kfMid = interpKeyframes(restored.keyframes, 0.5f)
+        assertTrue(kfMid.x > 0.3f)
+    }
+
+    @Test
+    fun studioHelpers_backupMediaLibraryExportHistoryAndSizeEstimate() {
+        val dir = File(app.cacheDir, "studio_helpers_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val rawProj = """{"schemaVersion":2,"name":"Demo","clips":[]}"""
+            val backup = ProjectBackupCodec.exportBackupJson(rawProj)
+            assertTrue(backup.contains("com.app.videoeditor.project_backup"))
+            val imported = ProjectBackupCodec.importBackupJson(backup)
+            assertNotNull(imported)
+            assertTrue(imported!!.contains("Demo"))
+            assertNull(ProjectBackupCodec.importBackupJson("{\"hello\":\"world\"}"))
+
+            val entries = listOf(
+                MediaLibraryEntry("content://a", "Intro Drone", MediaItemType.Video, 4000L, 1920, 1080, 10L, false),
+                MediaLibraryEntry("content://b", "Voice Track", MediaItemType.Audio, 8000L, 0, 0, 20L, true)
+            )
+            MediaLibraryStore.save(dir, entries)
+            val loadedLib = MediaLibraryStore.load(dir)
+            assertEquals(2, loadedLib.size)
+            assertEquals(1, MediaLibraryStore.filterEntries(loadedLib, "drone").size)
+            assertEquals(1, MediaLibraryStore.filterEntries(loadedLib, "", typeFilter = MediaItemType.Audio, favoritesOnly = true).size)
+
+            val history = listOf(ExportHistoryEntry(1L, "Demo", "content://out.mp4", "1080p • 5 MB", 100L))
+            ExportHistoryStore.save(dir, history)
+            assertEquals(1, ExportHistoryStore.load(dir).size)
+
+            val est = estimateExportBytes(totalMs = 10_000L, bitrateBps = 8_000_000)
+            // 10s * (8Mbps + 192kbps) / 8 = 10,240,000 bytes
+            assertTrue(est in 10_000_000L..10_500_000L)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun glEffectsTransitionsBackgroundOverlayAndCaptions_respectProSettings() {
+        assertTrue(CinematicGradeGlEffect().isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(exposure = 0.25f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(glitch = 0.3f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(maskShape = MaskShape.RadialGrad).isNoOp(1920, 1080))
+
+        val clip = Clip(
+            id = 1L,
+            uri = Uri.parse("content://media/video/1"),
+            durationMs = 5_000L,
+            width = 1920,
+            height = 1080,
+            brightness = 0.3f,
+            filter = Filter.Kodak,
+            exposure = 0.4f,
+            transitionType = TransitionType.WipeLeft,
+            transitionMs = 400L
+        )
+        val gradedEffects = buildVideoEffects(
+            ctx = app,
+            c = clip,
+            presentation = null,
+            forExport = true,
+            bypassGrading = false
+        )
+        val bypassedEffects = buildVideoEffects(
+            ctx = app,
+            c = clip,
+            presentation = null,
+            forExport = true,
+            bypassGrading = true
+        )
+        assertTrue(gradedEffects.any { it is CinematicGradeGlEffect })
+        assertFalse(bypassedEffects.any { it is CinematicGradeGlEffect })
+        assertTrue(gradedEffects.size > bypassedEffects.size)
+
+        // CanvasBackground overlay only renders when mode != Black and aspect mismatches
+        assertNull(createCanvasBackgroundOverlay(clip, 1920, 1080, CanvasBackground(CanvasBackgroundMode.Black)))
+        assertNull(createCanvasBackgroundOverlay(clip, 1920, 1080, CanvasBackground(CanvasBackgroundMode.Gradient)))
+        val gradOverlay = createCanvasBackgroundOverlay(
+            clip,
+            1080,
+            1920,
+            CanvasBackground(CanvasBackgroundMode.Gradient, 0xFF112233.toInt(), 0xFF050608.toInt())
+        ) as? androidx.media3.effect.BitmapOverlay
+        assertNotNull(gradOverlay)
+        val matteBmp = gradOverlay!!.getBitmap(0L)
+        assertEquals(1080, matteBmp.width)
+        assertEquals(1920, matteBmp.height)
+        gradOverlay.release()
+        assertNotNull(createCanvasBackgroundOverlay(clip, 1080, 1920, CanvasBackground(CanvasBackgroundMode.Solid, 0xFF112233.toInt())))
+
+        // Rich caption bitmap with gradient, spacing, and alignment
+        val styledLayer = TextLayer(
+            id = 2L,
+            text = "Line One\nSecond",
+            color = 0xFFFFFFFF.toInt(),
+            gradientEndColor = 0xFF5B8CFF.toInt(),
+            letterSpacing = 0.1f,
+            lineSpacing = 1.3f,
+            alignment = 0,
+            rotation = 12f
+        )
+        val bmp = CaptionBitmapFactory.render(app, styledLayer)
+        assertTrue(bmp.width >= 32 && bmp.height >= 32)
+        bmp.recycle()
+        val bmpRight = CaptionBitmapFactory.render(app, styledLayer.copy(alignment = 2))
+        assertTrue(bmpRight.width >= 32 && bmpRight.height >= 32)
+        bmpRight.recycle()
+    }
+
+    @Test
+    fun audioProcessorPanEcho_andCompositionSoloMuteVisibilityAndTransmux() {
+        val panRightProc = StudioAudioProcessor(
+            totalDurationMs = 1000L,
+            pan = 1f,
+            echoAmount = 0.4f
+        )
+        assertFalse(panRightProc.isNoOp())
+        panRightProc.configure(AudioProcessor.AudioFormat(44100, 2, C.ENCODING_PCM_16BIT))
+        panRightProc.flush()
+
+        val frames = 200
+        val input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
+        repeat(frames) {
+            input.putShort(12000) // L
+            input.putShort(12000) // R
+        }
+        input.flip()
+        panRightProc.queueInput(input)
+        val out = panRightProc.output
+        assertEquals(frames * 4, out.remaining())
+        val outL = abs(out.short.toInt())
+        val outR = abs(out.short.toInt())
+        assertEquals("Full-right pan must silence left channel", 0, outL)
+        assertTrue("Full-right pan must retain right channel signal", outR > 5000)
+
+        val clip = Clip(1L, Uri.parse("content://media/v/1"), 5_000L, 1920, 1080)
+        assertTrue(canLosslessTransmux(listOf(clip), emptyList(), emptyList(), Aspect.Original, false, 0))
+        assertFalse(canLosslessTransmux(listOf(clip.copy(exposure = 0.2f)), emptyList(), emptyList(), Aspect.Original, false, 0))
+        assertFalse(canLosslessTransmux(listOf(clip), emptyList(), emptyList(), Aspect.R9x16, false, 0))
+
+        // Solo/Mute filtering and hidden PiP exclusion in buildComposition
+        val hiddenPip = PipClip(10L, Uri.parse("content://media/v/p"), "Hidden", 3_000L, 720, 1280, visible = false)
+        val mutedAudio = AudioTrack(20L, Uri.parse("content://media/a/1"), "Muted", muted = true)
+        val soloAudio = AudioTrack(21L, Uri.parse("content://media/a/2"), "Solo", solo = true)
+        val bgAudio = AudioTrack(22L, Uri.parse("content://media/a/3"), "BG", solo = false)
+        val comp = buildComposition(
+            ctx = app,
+            clips = listOf(clip),
+            presentation = Presentation.createForWidthAndHeight(1920, 1080, Presentation.LAYOUT_SCALE_TO_FIT),
+            outputWidth = 1920,
+            outputHeight = 1080,
+            tracks = listOf(mutedAudio, soloAudio, bgAudio),
+            pipClips = listOf(hiddenPip)
+        )
+        // Main sequence + only 1 active solo audio track (bgAudio & mutedAudio excluded)
+        assertEquals(2, comp.sequences.size)
+        assertFalse(comp.sequences[0].editedMediaItems.first().effects.videoEffects.any { it is androidx.media3.effect.OverlayEffect })
+    }
+
+    @Test
+    fun proTimelineOperations_markersRippleBatchAttributesLocksAndKeyframeTools() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val c1 = Clip(1L, Uri.parse("content://v/1"), 4_000L, 1920, 1080, exposure = 0.35f, filter = Filter.Cinema)
+            val c2 = Clip(2L, Uri.parse("content://v/2"), 4_000L, 1920, 1080)
+            val c3 = Clip(3L, Uri.parse("content://v/3"), 4_000L, 1920, 1080)
+            vm.clips = listOf(c1, c2, c3)
+            vm.selectedId = c1.id
+
+            // Copy & paste color/FX attributes from c1 to multi-selected c2 & c3
+            vm.copySelectedAttributes()
+            vm.toggleMultiSelectClip(c2.id)
+            vm.toggleMultiSelectClip(c3.id)
+            vm.pasteAttributesToSelected()
+            assertEquals(0.35f, vm.clips[1].exposure, 0.001f)
+            assertEquals(Filter.Cinema, vm.clips[2].filter)
+
+            // Batch mute & filter
+            vm.batchApplyFilter(Filter.Vivid)
+            vm.batchMuteSelected(true)
+            assertEquals(Filter.Vivid, vm.clips[1].filter)
+            assertTrue(vm.clips[2].muted)
+            assertEquals(Filter.Cinema, vm.clips[0].filter)
+
+            // Timeline markers & ripple delete shifting downstream items
+            vm.clearMultiSelection()
+            vm.addMarkerAtPlayhead("Intro Beat")
+            vm.markers = vm.markers + TimelineMarker(99L, 6_000L, "Mid Drop")
+            vm.pipClips = listOf(PipClip(50L, Uri.parse("content://v/p"), "Overlay", 2_000L, 720, 1280, offsetMs = 5_000L))
+            vm.selectedId = c1.id // 4_000ms at timeline 0
+            vm.rippleDeleteSelected(forceRipple = true)
+            assertEquals(2, vm.clips.size)
+            assertEquals(1_000L, vm.pipClips.first().offsetMs)
+            assertEquals(2_000L, vm.markers.first { it.id == 99L }.timeMs)
+
+            // Track locking prevents edits on locked main track
+            vm.trackLockedMain = true
+            vm.update(c2.id) { it.copy(brightness = 0.9f) }
+            assertEquals(0f, vm.clips.first { it.id == c2.id }.brightness, 0.001f)
+            vm.trackLockedMain = false
+
+            // Keyframe duplicate, reverse, copy & paste
+            vm.selectedId = c2.id
+            vm.update(c2.id) {
+                it.copy(keyframes = listOf(Keyframe(0.1f, x = -0.5f), Keyframe(0.8f, x = 0.5f)))
+            }
+            vm.duplicateKeyframe(0)
+            assertEquals(3, vm.selected!!.keyframes.size)
+            vm.reverseKeyframes()
+            assertEquals(0.2f, vm.selected!!.keyframes.first().t, 0.001f)
+            vm.copyClipKeyframes()
+            vm.selectedId = c3.id
+            vm.pasteClipKeyframes()
+            assertEquals(3, vm.selected!!.keyframes.size)
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun schemaV3RoundTrip_rgbSplitToneVhsMotionBlurTextKeyframesAudioCompressorReverbAndBeatMarkers() {
+        assertEquals(3, PROJECT_SCHEMA_VERSION)
+        val layer = TextLayer(
+            id = 91L,
+            text = "NEON TITLE",
+            anim = TextAnim.Bounce,
+            customFontPath = "/tmp/custom.ttf",
+            customFontName = "CustomDisplay.ttf",
+            glowEnabled = true,
+            keyframes = listOf(
+                Keyframe(0f, x = -0.3f, y = 0.2f, scale = 0.8f, opacity = 0.4f),
+                Keyframe(1f, x = 0.1f, y = -0.1f, scale = 1.2f, opacity = 1f)
+            )
+        )
+        val clip = Clip(
+            id = 90L,
+            uri = Uri.parse("content://media/video/90"),
+            durationMs = 10_000L,
+            width = 1920,
+            height = 1080,
+            redGain = 1.15f,
+            greenGain = 0.95f,
+            blueGain = 1.25f,
+            shadowTintWarmth = -0.35f,
+            highlightTintWarmth = 0.4f,
+            vhs = 0.55f,
+            motionBlur = 0.45f,
+            originalUriBeforeReverse = "content://media/video/orig90",
+            transitionType = TransitionType.GlitchCut,
+            transitionMs = 450L,
+            layers = listOf(layer)
+        )
+        val restored = clipFromJson(clip.toJson())
+        assertEquals(1.15f, restored.redGain, 0.001f)
+        assertEquals(0.95f, restored.greenGain, 0.001f)
+        assertEquals(1.25f, restored.blueGain, 0.001f)
+        assertEquals(-0.35f, restored.shadowTintWarmth, 0.001f)
+        assertEquals(0.4f, restored.highlightTintWarmth, 0.001f)
+        assertEquals(0.55f, restored.vhs, 0.001f)
+        assertEquals(0.45f, restored.motionBlur, 0.001f)
+        assertEquals("content://media/video/orig90", restored.originalUriBeforeReverse)
+        assertEquals(TransitionType.GlitchCut, restored.transitionType)
+
+        val restoredLayer = restored.layers.first()
+        assertEquals(TextAnim.Bounce, restoredLayer.anim)
+        assertEquals("/tmp/custom.ttf", restoredLayer.customFontPath)
+        assertEquals("CustomDisplay.ttf", restoredLayer.customFontName)
+        assertTrue(restoredLayer.glowEnabled)
+        assertEquals(2, restoredLayer.keyframes.size)
+
+        val circleClip = clip.copy(transitionType = TransitionType.CircleMask)
+        assertEquals(TransitionType.CircleMask, clipFromJson(circleClip.toJson()).transitionType)
+
+        val audio = AudioTrack(
+            id = 92L,
+            uri = Uri.parse("content://media/audio/92"),
+            name = "Mastered.wav",
+            compressorAmount = 0.65f,
+            reverbAmount = 0.4f
+        )
+        val restoredAudio = audioFromJson(audio.toJson())
+        assertEquals(0.65f, restoredAudio.compressorAmount, 0.001f)
+        assertEquals(0.4f, restoredAudio.reverbAmount, 0.001f)
+
+        val beatMarker = TimelineMarker(id = 7L, timeMs = 1500L, label = "Beat 1", color = 0xFF22D3EE.toInt(), isBeat = true)
+        assertTrue(beatMarker.isBeat)
+
+        // Shader no-op checks for new v3 GPU uniforms
+        assertFalse(CinematicGradeGlEffect(redGain = 1.2f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(shadowTintWarmth = -0.3f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(highlightTintWarmth = 0.25f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(vhs = 0.4f).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(motionBlur = 0.3f).isNoOp(1920, 1080))
+        assertFalse(canLosslessTransmux(listOf(clip.copy(vhs = 0.3f, transitionType = TransitionType.None, layers = emptyList())), emptyList(), emptyList(), Aspect.Original, false, 0))
+    }
+
+    @Test
+    fun customPresetStore_savesAndReloadsCustomGradePresets() {
+        val dir = File(app.cacheDir, "preset_store_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val baseClip = Clip(
+                id = 1L,
+                uri = Uri.parse("content://v/1"),
+                durationMs = 4000L,
+                width = 1920,
+                height = 1080,
+                exposure = 0.2f,
+                redGain = 0.9f,
+                blueGain = 1.2f,
+                shadowTintWarmth = -0.4f,
+                highlightTintWarmth = 0.35f,
+                vhs = 0.25f,
+                motionBlur = 0.15f,
+                filter = Filter.TealOrange,
+                lutName = "Kodak2383"
+            )
+            val preset = CustomGradePreset(
+                id = 501L,
+                name = "Teal Neon Look",
+                attributes = baseClip.extractAttributes()
+            )
+            CustomPresetStore.save(dir, listOf(preset))
+            val loaded = CustomPresetStore.load(dir)
+            assertEquals(1, loaded.size)
+            assertEquals("Teal Neon Look", loaded[0].name)
+            assertEquals(1.2f, loaded[0].attributes.blueGain, 0.001f)
+            assertEquals(-0.4f, loaded[0].attributes.shadowTintWarmth, 0.001f)
+            assertEquals(0.25f, loaded[0].attributes.vhs, 0.001f)
+            assertEquals(Filter.TealOrange, loaded[0].attributes.filter)
+            assertEquals("Kodak2383", loaded[0].attributes.lutName)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun builtInSfxGenerator_synthesizesValidStereoWavForAllPresets() {
+        val dir = File(app.cacheDir, "sfx_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            for (sfx in BuiltInSfx.entries) {
+                val wav = File(dir, "${sfx.id}.wav")
+                BuiltInSfxGenerator.synthesizeToWav(sfx, wav)
+                assertTrue("WAV missing for ${sfx.name}", wav.exists())
+                val bytes = wav.readBytes()
+                assertTrue("WAV too small for ${sfx.name}", bytes.size > 44)
+                assertEquals("RIFF", String(bytes, 0, 4))
+                assertEquals("WAVE", String(bytes, 8, 4))
+                // Verify non-silent audio payload
+                var maxAbs = 0
+                val bb = ByteBuffer.wrap(bytes, 44, bytes.size - 44).order(ByteOrder.LITTLE_ENDIAN)
+                while (bb.remaining() >= 2) {
+                    val v = abs(bb.short.toInt())
+                    if (v > maxAbs) maxAbs = v
+                }
+                assertTrue("Expected audible waveform for ${sfx.name}, got peak $maxAbs", maxAbs > 500)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun beatDetectionAndCompressorReverbDsp_detectBpmAndProcessPcmCleanly() {
+        // 120 BPM synthetic peak train: 100ms buckets -> sharp beat every 5 buckets (500ms)
+        val peaks = FloatArray(60) { i -> if (i % 5 == 2) 0.92f else 0.12f }
+        val result = MediaAnalyzer.detectBeatsFromPeaks(peaks, bucketMs = 100, minBeatSpacingMs = 300L)
+        assertTrue("Expected at least 6 detected beats, got ${result.beatsMs.size}", result.beatsMs.size >= 6)
+        assertTrue("Expected ~120 BPM, got ${result.bpm}", result.bpm in 110..130)
+
+        val dsp = StudioAudioProcessor(
+            totalDurationMs = 1000L,
+            compressorAmount = 0.7f,
+            reverbAmount = 0.5f
+        )
+        assertFalse(dsp.isNoOp())
+        dsp.configure(AudioProcessor.AudioFormat(44100, 2, C.ENCODING_PCM_16BIT))
+        dsp.flush()
+
+        val frames = 2048
+        val input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
+        for (i in 0 until frames) {
+            val s: Short = if (i < 256) 24000 else 0
+            input.putShort(s)
+            input.putShort(s)
+        }
+        input.flip()
+        dsp.queueInput(input)
+        val out = dsp.output
+        assertEquals(frames * 4, out.remaining())
+        // After the 256-frame impulse, reverb tail should still produce non-zero samples past frame 1400 (~31ms)
+        out.position(1400 * 4)
+        var tailPeak = 0
+        while (out.remaining() >= 2) {
+            val v = abs(out.short.toInt())
+            if (v > tailPeak) tailPeak = v
+        }
+        assertTrue("Expected audible reverb tail > 10, got $tailPeak", tailPeak > 10)
+    }
+
+    @Test
+    fun pipBlendModesTitlePresetsOfflineAiAndAudioBitrateEstimator() = kotlinx.coroutines.runBlocking {
+        val srcBmp = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(180, 120, 60))
+        }
+        try {
+            for (mode in listOf(BlendModeType.Screen, BlendModeType.Add, BlendModeType.Multiply, BlendModeType.Overlay)) {
+                val pip = PipClip(1L, Uri.parse("content://v/p"), "Overlay", 3000L, 80, 80, blendMode = mode)
+                val rendered = renderStyledPipBitmap(srcBmp, pip, 80, 80)
+                assertEquals(80, rendered.width)
+                assertEquals(80, rendered.height)
+                rendered.recycle()
+            }
+        } finally {
+            srcBmp.recycle()
+        }
+
+        // All 5 animated Title Presets + Glow caption rendering
+        for (preset in TitlePreset.entries) {
+            val layer = buildTitlePresetLayer(id = 1L, preset = preset)
+            assertTrue(layer.text.isNotBlank())
+            val bmp = CaptionBitmapFactory.render(app, layer.copy(glowEnabled = true))
+            assertTrue(bmp.width >= 32 && bmp.height >= 32)
+            bmp.recycle()
+        }
+
+        // Honest offline AI repository preserves subtitles untouched
+        val repo = LocalPlaceholderAiRepository()
+        val cues = listOf(SrtCue(1, 0L, 2000L, "Hello world"))
+        val (returnedCues, resp) = repo.translateSubtitles(cues, "Spanish")
+        assertEquals("Hello world", returnedCues.first().text)
+        assertTrue(resp.isPlaceholder)
+
+        // Export size estimator scales with audioBitrateKbps
+        val est128 = estimateExportBytes(totalMs = 60_000L, bitrateBps = 8_000_000, audioBitrateKbps = 128)
+        val est320 = estimateExportBytes(totalMs = 60_000L, bitrateBps = 8_000_000, audioBitrateKbps = 320)
+        assertTrue("320kbps audio should estimate larger file than 128kbps", est320 > est128)
+    }
+
+    @Test
+    fun viewModelFlagshipWorkflows_customPresetsSlipBeatMarkersTitlePresetsAndTextKeyframes() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val c1 = Clip(
+                id = 301L,
+                uri = Uri.parse("content://v/301"),
+                durationMs = 10_000L,
+                width = 1920,
+                height = 1080,
+                startMs = 2_000L,
+                endMs = 6_000L,
+                redGain = 1.2f,
+                vhs = 0.4f
+            )
+            val c2 = Clip(id = 302L, uri = Uri.parse("content://v/302"), durationMs = 5_000L, width = 1920, height = 1080)
+            vm.clips = listOf(c1, c2)
+            vm.selectedId = c1.id
+
+            // Slip edit shifts [startMs, endMs] while preserving output duration
+            val beforeDur = vm.selected!!.outputMs
+            vm.slipSelectedClip(500L)
+            assertEquals(2_500L, vm.selected!!.startMs)
+            assertEquals(6_500L, vm.selected!!.endMs)
+            assertEquals(beforeDur, vm.selected!!.outputMs)
+
+            // Save custom preset, apply to c2, and delete preset
+            val initialPresetCount = vm.customPresets.size
+            vm.saveCustomPreset("Retro VHS")
+            assertEquals(initialPresetCount + 1, vm.customPresets.size)
+            val savedPreset = vm.customPresets.first()
+            vm.selectedId = c2.id
+            vm.applyCustomPreset(savedPreset)
+            assertEquals(1.2f, vm.selected!!.redGain, 0.001f)
+            assertEquals(0.4f, vm.selected!!.vhs, 0.001f)
+            vm.deleteCustomPreset(savedPreset.id)
+            assertEquals(initialPresetCount, vm.customPresets.size)
+
+            // Animated Title Preset + Text Keyframe Motion
+            vm.addTitlePreset(TitlePreset.NeonPulse)
+            val layer = vm.selected!!.layers.lastOrNull()
+            assertNotNull(layer)
+            assertTrue(layer!!.glowEnabled)
+            vm.addTextKeyframe(layer.id, 0.25f)
+            assertEquals(1, vm.selected!!.layers.first { it.id == layer.id }.keyframes.size)
+            vm.updateTextKeyframe(layer.id, 0) { it.copy(scale = 1.5f) }
+            assertEquals(1.5f, vm.selected!!.layers.first { it.id == layer.id }.keyframes[0].scale, 0.001f)
+            vm.deleteTextKeyframe(layer.id, 0)
+            assertTrue(vm.selected!!.layers.first { it.id == layer.id }.keyframes.isEmpty())
+
+            // Beat markers clear only beat markers, leaving manual markers intact
+            vm.markers = listOf(
+                TimelineMarker(1L, 1000L, "Manual", isBeat = false),
+                TimelineMarker(2L, 1500L, "Beat 1", isBeat = true),
+                TimelineMarker(3L, 2000L, "Beat 2", isBeat = true)
+            )
+            vm.clearBeatMarkers()
+            assertEquals(1, vm.markers.size)
+            assertFalse(vm.markers.first().isBeat)
+
+            // 2K 60fps Master export preset sets high quality, bitrate level 3 & 320 kbps audio
+            vm.applyPreset(4)
+            assertEquals(3, vm.bitrateLevel)
+            assertEquals(320, vm.audioBitrateKbps)
+            assertTrue(vm.quality >= 720)
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
 }
+
+
 

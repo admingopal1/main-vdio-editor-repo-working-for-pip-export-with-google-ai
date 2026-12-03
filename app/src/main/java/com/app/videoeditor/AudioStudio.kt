@@ -44,16 +44,21 @@ class StudioAudioProcessor(
     private val eqBassDb: Float = 0f,
     private val eqMidDb: Float = 0f,
     private val eqTrebleDb: Float = 0f,
-    private val volumePoints: List<VolumePoint> = emptyList(),
+    volumePoints: List<VolumePoint> = emptyList(),
     private val pan: Float = 0f,
-    private val echoAmount: Float = 0f
+    private val echoAmount: Float = 0f,
+    private val compressorAmount: Float = 0f,
+    private val reverbAmount: Float = 0f
 ) : BaseAudioProcessor() {
 
+    private val sortedVolumePoints: List<VolumePoint> = volumePoints.sortedBy { it.t }
     private var framesProcessed: Long = 0L
     private var sampleRate: Int = 44100
     private var channels: Int = 2
     private var gateEnv: Float = 1f
     private var duckEnv: Float = 1f
+    private var compEnv: Float = 0f
+    private var frameSamples: FloatArray = FloatArray(8)
 
     // Per-channel biquad filter states (up to 8 channels)
     private var hpFilters: Array<Biquad> = emptyArray()
@@ -61,10 +66,15 @@ class StudioAudioProcessor(
     private var midFilters: Array<Biquad> = emptyArray()
     private var trebleFilters: Array<Biquad> = emptyArray()
 
-    // ~140ms circular delay buffer for lightweight stereo echo/reverb ambience
+    // ~140ms circular delay buffer for stereo echo
     private var delayBuffer: FloatArray = FloatArray(0)
     private var delayWriteIdx: Int = 0
     private var delayLenFrames: Int = 0
+
+    // 4-tap Schroeder comb reverb buffers (29ms, 37ms, 43ms, 53ms)
+    private var reverbCombs: Array<FloatArray> = emptyArray()
+    private var reverbLens: IntArray = IntArray(0)
+    private var reverbIndices: IntArray = IntArray(4)
 
     private val hasEq: Boolean
         get() = abs(eqBassDb) > 0.1f || abs(eqMidDb) > 0.1f || abs(eqTrebleDb) > 0.1f
@@ -74,8 +84,9 @@ class StudioAudioProcessor(
             fadeInMs <= 0L && fadeOutMs <= 0L &&
             noiseReduction <= 0.005f && !voiceEnhance &&
             (duckingAmount <= 0.005f || duckWindows.isEmpty()) &&
-            !hasEq && volumePoints.isEmpty() &&
-            abs(pan) <= 0.02f && echoAmount <= 0.005f
+            !hasEq && sortedVolumePoints.isEmpty() &&
+            abs(pan) <= 0.02f && echoAmount <= 0.005f &&
+            compressorAmount <= 0.005f && reverbAmount <= 0.005f
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
@@ -83,6 +94,7 @@ class StudioAudioProcessor(
         }
         sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         channels = inputAudioFormat.channelCount.coerceIn(1, 8)
+        frameSamples = FloatArray(channels)
         rebuildFilters()
         return inputAudioFormat
     }
@@ -91,6 +103,7 @@ class StudioAudioProcessor(
         framesProcessed = 0L
         gateEnv = 1f
         duckEnv = 1f
+        compEnv = 0f
         rebuildFilters()
     }
 
@@ -103,6 +116,35 @@ class StudioAudioProcessor(
         delayLenFrames = ((sampleRate * 140L) / 1000L).toInt().coerceAtLeast(1)
         delayBuffer = if (echoAmount > 0.005f) FloatArray(delayLenFrames * channels) else FloatArray(0)
         delayWriteIdx = 0
+
+        if (reverbAmount > 0.005f) {
+            val tapMs = intArrayOf(29, 37, 43, 53)
+            reverbLens = IntArray(4) { ((sampleRate * tapMs[it].toLong()) / 1000L).toInt().coerceAtLeast(16) }
+            reverbCombs = Array(4) { i -> FloatArray(reverbLens[i] * channels) }
+            reverbIndices = IntArray(4)
+        } else {
+            reverbCombs = emptyArray()
+            reverbLens = IntArray(0)
+            reverbIndices = IntArray(4)
+        }
+    }
+
+    private fun evalSortedVolume(frac: Float): Float {
+        val pts = sortedVolumePoints
+        if (pts.isEmpty()) return baseVolume
+        if (frac <= pts[0].t) return pts[0].gain * baseVolume
+        val lastIdx = pts.lastIndex
+        if (frac >= pts[lastIdx].t) return pts[lastIdx].gain * baseVolume
+        var lo = 0
+        var hi = lastIdx
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (pts[mid].t <= frac) lo = mid else hi = mid
+        }
+        val a = pts[lo]
+        val b = pts[lo + 1]
+        val f = ((frac - a.t) / (b.t - a.t).coerceAtLeast(0.0001f)).coerceIn(0f, 1f)
+        return (a.gain + (b.gain - a.gain) * f) * baseVolume
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -116,18 +158,33 @@ class StudioAudioProcessor(
         val clampedPan = pan.coerceIn(-1f, 1f)
         val leftPanGain = if (clampedPan > 0f) 1f - clampedPan else 1f
         val rightPanGain = if (clampedPan < 0f) 1f + clampedPan else 1f
-        val wet = echoAmount.coerceIn(0f, 0.85f)
+        val wetEcho = echoAmount.coerceIn(0f, 0.85f)
+        val compAmt = compressorAmount.coerceIn(0f, 1f)
+        val compThresh = 0.72f - 0.54f * compAmt
+        val compRatio = 1f + 5f * compAmt
+        val compMakeup = 1f + compAmt * 0.65f
+        val wetReverb = reverbAmount.coerceIn(0f, 0.85f)
+        val revFeedback = 0.48f + wetReverb * 0.34f
+        val hasDuck = duckingAmount > 0.005f && duckWindows.isNotEmpty()
+        val hasGate = noiseReduction > 0.005f
+        val hasComp = compAmt > 0.005f
+        val hasEcho = wetEcho > 0.005f && delayBuffer.isNotEmpty()
+        val hasReverb = wetReverb > 0.005f && reverbCombs.size == 4
+        val doBass = abs(eqBassDb) > 0.1f
+        val doMid = abs(eqMidDb) > 0.1f || voiceEnhance
+        val doTreble = abs(eqTrebleDb) > 0.1f
 
         val bytesPerFrame = channels * 2
         val frameCount = remaining / bytesPerFrame
+        val samples = frameSamples
 
         for (f in 0 until frameCount) {
             val frameIdx = framesProcessed++
             val timeMs = (frameIdx * 1000L) / sampleRate
             val frac = (frameIdx.toFloat() / totalFrames.coerceAtLeast(1L)).coerceIn(0f, 1f)
 
-            // 1. Envelope: fade-in, fade-out, volume automation
-            var gain = interpVolume(volumePoints, frac, baseVolume)
+            // 1. Envelope: fade-in, fade-out, zero-alloc volume automation
+            var gain = evalSortedVolume(frac)
             if (fadeInFrames > 0 && frameIdx < fadeInFrames) {
                 gain *= frameIdx.toFloat() / fadeInFrames
             }
@@ -136,16 +193,22 @@ class StudioAudioProcessor(
             }
 
             // 2. Smooth audio ducking during voiceover windows
-            if (duckingAmount > 0.005f && duckWindows.isNotEmpty()) {
-                val insideDuck = duckWindows.any { timeMs in it.startMs..it.endMs }
+            if (hasDuck) {
+                var insideDuck = false
+                for (wIdx in duckWindows.indices) {
+                    val dw = duckWindows[wIdx]
+                    if (timeMs in dw.startMs..dw.endMs) {
+                        insideDuck = true
+                        break
+                    }
+                }
                 val targetDuck = if (insideDuck) (1f - duckingAmount.coerceIn(0f, 0.85f)) else 1f
                 duckEnv += (targetDuck - duckEnv) * 0.003f
                 gain *= duckEnv
             }
 
-            // Read frame samples for peak measurement (noise gate)
+            // Read frame samples for peak measurement (noise gate + compressor)
             var framePeak = 0f
-            val samples = FloatArray(channels)
             for (ch in 0 until channels) {
                 val s = inputBuffer.short / 32768f
                 samples[ch] = s
@@ -154,28 +217,51 @@ class StudioAudioProcessor(
             }
 
             // 3. Adaptive noise gate
-            if (noiseReduction > 0.005f) {
+            if (hasGate) {
                 val targetGate = if (framePeak < gateThreshold) 1f - noiseReduction * 0.85f else 1f
                 val coeff = if (targetGate > gateEnv) 0.02f else 0.0015f
                 gateEnv += (targetGate - gateEnv) * coeff
                 gain *= gateEnv
             }
 
-            // 4. EQ + Voice Enhance + Echo + Pan + Soft Limiter
+            // 4. Dynamics Compressor (envelope follower + gain reduction + makeup)
+            if (hasComp) {
+                val envCoeff = if (framePeak > compEnv) 0.08f else 0.002f
+                compEnv += (framePeak - compEnv) * envCoeff
+                val compGain = if (compEnv > compThresh && compEnv > 0.0001f) {
+                    val over = compEnv - compThresh
+                    val compressed = compThresh + over / compRatio
+                    (compressed / compEnv) * compMakeup
+                } else {
+                    compMakeup
+                }
+                gain *= compGain
+            }
+
+            // 5. EQ + Voice Enhance + Echo + Multi-Tap Reverb + Pan + Soft Limiter
             for (ch in 0 until channels) {
                 var x = samples[ch]
-                if (voiceEnhance) {
-                    x = hpFilters[ch].process(x)
-                }
-                if (abs(eqBassDb) > 0.1f) x = bassFilters[ch].process(x)
-                if (abs(eqMidDb) > 0.1f || voiceEnhance) x = midFilters[ch].process(x)
-                if (abs(eqTrebleDb) > 0.1f) x = trebleFilters[ch].process(x)
-                if (wet > 0.005f && delayBuffer.isNotEmpty()) {
+                if (voiceEnhance) x = hpFilters[ch].process(x)
+                if (doBass) x = bassFilters[ch].process(x)
+                if (doMid) x = midFilters[ch].process(x)
+                if (doTreble) x = trebleFilters[ch].process(x)
+                if (hasEcho) {
                     val dIdx = delayWriteIdx * channels + ch
                     val delayed = delayBuffer[dIdx]
-                    val blended = x + delayed * wet * 0.55f
-                    delayBuffer[dIdx] = (x + delayed * (wet * 0.35f)).coerceIn(-1f, 1f)
+                    val blended = x + delayed * wetEcho * 0.55f
+                    delayBuffer[dIdx] = (x + delayed * (wetEcho * 0.35f)).coerceIn(-1f, 1f)
                     x = blended
+                }
+                if (hasReverb) {
+                    var revSum = 0f
+                    for (tap in 0 until 4) {
+                        val buf = reverbCombs[tap]
+                        val rIdx = reverbIndices[tap] * channels + ch
+                        val tapOut = buf[rIdx]
+                        revSum += tapOut
+                        buf[rIdx] = (x + tapOut * revFeedback).coerceIn(-1f, 1f)
+                    }
+                    x = x * (1f - wetReverb * 0.35f) + (revSum * 0.25f) * wetReverb * 0.9f
                 }
                 val chPan = when {
                     channels < 2 -> 1f
@@ -184,14 +270,19 @@ class StudioAudioProcessor(
                     else -> 1f
                 }
                 x *= gain * chPan
-                if (voiceEnhance || gain > 1f || wet > 0.005f) {
+                if (voiceEnhance || hasComp || gain > 1f || hasEcho || hasReverb) {
                     x = tanh(x.toDouble()).toFloat()
                 }
                 val pcm = (x.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                 out.putShort(pcm)
             }
-            if (wet > 0.005f && delayBuffer.isNotEmpty()) {
+            if (hasEcho) {
                 delayWriteIdx = (delayWriteIdx + 1) % delayLenFrames
+            }
+            if (hasReverb) {
+                for (tap in 0 until 4) {
+                    reverbIndices[tap] = (reverbIndices[tap] + 1) % reverbLens[tap]
+                }
             }
         }
         out.flip()
@@ -379,12 +470,59 @@ object MediaAnalyzer {
     }
 
     /**
-     * Estimates horizontal subject center-of-mass (returning cropL, cropR for 9:16 vertical reframe)
+     * On-device musical beat & onset detector using positive energy-flux over adaptive local averages.
+     * Returns detected beat timestamps and estimated BPM (60..200).
+     */
+    fun detectBeatsFromPeaks(
+        peaks: FloatArray,
+        bucketMs: Int = 100,
+        minBeatSpacingMs: Long = 300L
+    ): BeatAnalysisResult {
+        if (peaks.size < 4) return BeatAnalysisResult(0, emptyList())
+        val flux = FloatArray(peaks.size)
+        for (i in 1 until peaks.size) {
+            flux[i] = (peaks[i] - peaks[i - 1]).coerceAtLeast(0f)
+        }
+        val beats = mutableListOf<Long>()
+        val halfWin = 5
+        var lastBeatMs = -minBeatSpacingMs
+        for (i in 1 until peaks.size - 1) {
+            val lo = (i - halfWin).coerceAtLeast(0)
+            val hi = (i + halfWin).coerceAtMost(peaks.lastIndex)
+            var sum = 0f
+            for (j in lo..hi) sum += flux[j]
+            val localAvg = sum / (hi - lo + 1)
+            val threshold = maxOf(0.08f, localAvg * 1.65f)
+            val isPeak = flux[i] >= flux[i - 1] && flux[i] >= flux[i + 1]
+            val tMs = i * bucketMs.toLong()
+            if (isPeak && flux[i] >= threshold && peaks[i] >= 0.35f && (tMs - lastBeatMs) >= minBeatSpacingMs) {
+                beats += tMs
+                lastBeatMs = tMs
+            }
+        }
+        val bpm = if (beats.size >= 2) {
+            val intervals = beats.zipWithNext { a, b -> b - a }.filter { it in 250L..1200L }.sorted()
+            if (intervals.isNotEmpty()) {
+                val medianMs = intervals[intervals.size / 2].coerceAtLeast(1L)
+                (60_000L / medianMs).toInt().coerceIn(60, 200)
+            } else 0
+        } else 0
+        return BeatAnalysisResult(bpm = bpm, beatsMs = beats)
+    }
+
+    /**
+     * Estimates horizontal subject center-of-mass (returning cropL, cropR for any narrower target aspect)
      * by computing Sobel-like horizontal gradient saliency across sampled frames.
      */
-    fun computeSmartVerticalReframe(ctx: Context, uri: Uri, timeMs: Long, srcW: Int, srcH: Int): Pair<Float, Float> {
+    fun computeSmartReframe(
+        ctx: Context,
+        uri: Uri,
+        timeMs: Long,
+        srcW: Int,
+        srcH: Int,
+        targetAspect: Float = 9f / 16f
+    ): Pair<Float, Float> {
         if (srcW <= 0 || srcH <= 0) return 0f to 0f
-        val targetAspect = 9f / 16f
         val srcAspect = srcW.toFloat() / srcH.toFloat()
         if (srcAspect <= targetAspect + 0.05f) return 0f to 0f
 
@@ -408,6 +546,9 @@ object MediaAnalyzer {
         val rightCrop = (totalCrop - leftCrop).coerceIn(0f, 0.45f)
         return leftCrop.coerceAtMost(0.45f) to rightCrop.coerceAtMost(0.45f)
     }
+
+    fun computeSmartVerticalReframe(ctx: Context, uri: Uri, timeMs: Long, srcW: Int, srcH: Int): Pair<Float, Float> =
+        computeSmartReframe(ctx, uri, timeMs, srcW, srcH, 9f / 16f)
 
     internal fun luminanceHistogram(bmp: Bitmap): FloatArray {
         val bins = FloatArray(16)

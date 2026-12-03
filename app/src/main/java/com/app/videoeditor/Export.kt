@@ -202,7 +202,17 @@ private fun transitionAndFadeEffects(c: Clip): List<Effect> {
         }
     }
 
-    if (c.transitionMs > 0L && (c.transitionType == TransitionType.SlideLeft || c.transitionType == TransitionType.ZoomBlur)) {
+    val isMatrixTransition = c.transitionMs > 0L && (
+        c.transitionType == TransitionType.SlideLeft ||
+            c.transitionType == TransitionType.ZoomBlur ||
+            c.transitionType == TransitionType.WipeLeft ||
+            c.transitionType == TransitionType.WipeUp ||
+            c.transitionType == TransitionType.SpinIn ||
+            c.transitionType == TransitionType.Reveal ||
+            c.transitionType == TransitionType.GlitchCut ||
+            c.transitionType == TransitionType.CircleMask
+        )
+    if (isMatrixTransition) {
         val trUs = c.transitionMs * 1000L
         val tb = TimeBase()
         out += object : MatrixTransformation {
@@ -218,6 +228,37 @@ private fun transitionAndFadeEffects(c: Clip): List<Effect> {
                             val s = 1f + 0.6f * eased
                             m.postScale(s, s)
                         }
+                        TransitionType.WipeLeft -> {
+                            m.postTranslate(-1.4f * eased, 0f)
+                            m.postScale(1f - 0.35f * eased, 1f)
+                        }
+                        TransitionType.WipeUp -> {
+                            m.postTranslate(0f, 1.5f * eased)
+                            m.postScale(1f, 1f - 0.35f * eased)
+                        }
+                        TransitionType.SpinIn -> {
+                            val a = frameAspect(c)
+                            m.postScale(a, 1f)
+                            m.postRotate(180f * eased)
+                            m.postScale(1f / a, 1f)
+                            val s = (1f - 0.7f * eased).coerceAtLeast(0.15f)
+                            m.postScale(s, s)
+                        }
+                        TransitionType.Reveal -> {
+                            val s = (1f - 0.85f * eased).coerceAtLeast(0.05f)
+                            m.postScale(s, s)
+                        }
+                        TransitionType.GlitchCut -> {
+                            val jitterX = sin(p * 48.0).toFloat() * 0.14f * p
+                            val jitterY = sin(p * 31.0).toFloat() * 0.06f * p
+                            val s = 1f + 0.22f * eased
+                            m.postScale(s, s)
+                            m.postTranslate(jitterX, jitterY)
+                        }
+                        TransitionType.CircleMask -> {
+                            val s = (1f - 0.92f * eased).coerceAtLeast(0.04f)
+                            m.postScale(s, s)
+                        }
                         else -> {}
                     }
                 }
@@ -226,6 +267,58 @@ private fun transitionAndFadeEffects(c: Clip): List<Effect> {
         }
     }
     return out
+}
+
+/**
+ * Renders a solid or gradient outer matte frame around letterboxed/pillarboxed video areas
+ * when [CanvasBackground.mode] != [CanvasBackgroundMode.Black] and fill-crop is disabled.
+ */
+fun createCanvasBackgroundOverlay(
+    clip: Clip,
+    outputWidth: Int,
+    outputHeight: Int,
+    bg: CanvasBackground
+): TextureOverlay? {
+    if (bg.mode == CanvasBackgroundMode.Black) return null
+    val w = outputWidth.coerceIn(64, 1920)
+    val h = outputHeight.coerceIn(64, 1920)
+    val outAspect = w.toFloat() / h.toFloat()
+    val clipAspect = frameAspect(clip)
+    if (kotlin.math.abs(outAspect - clipAspect) < 0.02f) return null
+
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    if (bg.mode == CanvasBackgroundMode.Gradient) {
+        canvas.drawColor(bg.primaryColor)
+        paint.shader = android.graphics.LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            bg.primaryColor, bg.secondaryColor,
+            Shader.TileMode.CLAMP
+        )
+    } else {
+        paint.color = bg.primaryColor
+    }
+    canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+
+    // Carve transparent window for the inner scaled video region
+    val clearPaint = Paint().apply {
+        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+    }
+    if (clipAspect > outAspect) {
+        val innerH = (w / clipAspect).coerceIn(1f, h.toFloat())
+        val top = (h - innerH) * 0.5f
+        canvas.drawRect(0f, top, w.toFloat(), top + innerH, clearPaint)
+    } else {
+        val innerW = (h * clipAspect).coerceIn(1f, w.toFloat())
+        val left = (w - innerW) * 0.5f
+        canvas.drawRect(left, 0f, left + innerW, h.toFloat(), clearPaint)
+    }
+    return object : BitmapOverlay() {
+        override fun getBitmap(presentationTimeUs: Long): Bitmap = bmp
+        override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
+            OverlaySettings.Builder().setOverlayFrameAnchor(0f, 0f).setBackgroundFrameAnchor(0f, 0f).build()
+    }
 }
 
 private fun textOverlays(ctx: Context, c: Clip, forExport: Boolean): List<TextureOverlay> =
@@ -365,9 +458,9 @@ fun renderStyledPipBitmap(
                 val sx = (cropLeft + u * cropW).toInt().coerceIn(0, srcW - 1)
                 val sy = (cropTop + v * cropH).toInt().coerceIn(0, srcH - 1)
                 val srcColor = srcPixels[sy * srcW + sx]
-                val r = Color.red(srcColor)
-                val g = Color.green(srcColor)
-                val b = Color.blue(srcColor)
+                var r = Color.red(srcColor)
+                var g = Color.green(srcColor)
+                var b = Color.blue(srcColor)
                 var a = Color.alpha(srcColor) / 255f
 
                 if (pip.chromaKeyEnabled && a > 0f) {
@@ -380,6 +473,40 @@ fun renderStyledPipBitmap(
                     } else if (dist < chromaHigh) {
                         val ct = ((dist - chromaLow) / chromaSpan).coerceIn(0f, 1f)
                         a *= ct * ct * (3f - 2f * ct)
+                    }
+                }
+
+                // Real visual blend modes compatible with Media3 BitmapOverlay compositing
+                when (pip.blendMode) {
+                    BlendModeType.Normal -> {}
+                    BlendModeType.Screen -> {
+                        val lum = maxOf(r, maxOf(g, b)) / 255f
+                        a *= lum
+                        r = (r + (255 - r) * 0.25f).roundToInt().coerceIn(0, 255)
+                        g = (g + (255 - g) * 0.25f).roundToInt().coerceIn(0, 255)
+                        b = (b + (255 - b) * 0.25f).roundToInt().coerceIn(0, 255)
+                    }
+                    BlendModeType.Add -> {
+                        val lum = ((r * 0.299f + g * 0.587f + b * 0.114f) / 255f).coerceIn(0f, 1f)
+                        a *= (lum * 1.15f).coerceIn(0f, 1f)
+                        r = (r * 1.25f).roundToInt().coerceIn(0, 255)
+                        g = (g * 1.25f).roundToInt().coerceIn(0, 255)
+                        b = (b * 1.25f).roundToInt().coerceIn(0, 255)
+                    }
+                    BlendModeType.Multiply -> {
+                        val lum = (r * 0.299f + g * 0.587f + b * 0.114f) / 255f
+                        a *= (1f - lum * 0.72f).coerceIn(0.12f, 1f)
+                        r = (r * 0.78f).roundToInt().coerceIn(0, 255)
+                        g = (g * 0.78f).roundToInt().coerceIn(0, 255)
+                        b = (b * 0.78f).roundToInt().coerceIn(0, 255)
+                    }
+                    BlendModeType.Overlay -> {
+                        val lum = (r * 0.299f + g * 0.587f + b * 0.114f) / 255f
+                        val contrast = kotlin.math.abs(lum - 0.5f) * 2f
+                        a *= (0.35f + 0.65f * contrast).coerceIn(0.2f, 1f)
+                        r = (((r / 255f - 0.5f) * 1.35f + 0.5f) * 255f).roundToInt().coerceIn(0, 255)
+                        g = (((g / 255f - 0.5f) * 1.35f + 0.5f) * 255f).roundToInt().coerceIn(0, 255)
+                        b = (((b / 255f - 0.5f) * 1.35f + 0.5f) * 255f).roundToInt().coerceIn(0, 255)
                     }
                 }
 
@@ -584,7 +711,10 @@ fun buildVideoEffects(
     projectTotalMs: Long = c.outputMs,
     outputWidth: Int = c.width,
     outputHeight: Int = c.height,
-    pipFallbacks: Map<Long, Bitmap> = emptyMap()
+    pipFallbacks: Map<Long, Bitmap> = emptyMap(),
+    bypassGrading: Boolean = false,
+    canvasBackground: CanvasBackground = CanvasBackground(),
+    fillFrame: Boolean = false
 ): List<Effect> {
     val l = mutableListOf<Effect>()
     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
@@ -603,82 +733,106 @@ fun buildVideoEffects(
     if (forExport) animEffect(c)?.let { l += it }
     l += kfEffects(c, kfFrac, forExport)
 
-    if (c.brightness != 0f) l += Brightness(c.brightness)
-    if (c.contrast != 0f) l += Contrast(c.contrast)
-    if (c.saturation != 0f || c.hue != 0f) {
-        l += HslAdjustment.Builder().adjustHue(c.hue * 180f).adjustSaturation(c.saturation * 100f).build()
-    }
-    if (c.warmth != 0f) {
-        l += RgbAdjustment.Builder()
-            .setRedScale(1f + 0.3f * c.warmth)
-            .setBlueScale(1f - 0.3f * c.warmth)
-            .build()
-    }
-    when (c.filter) {
-        Filter.None -> {}
-        Filter.Gray -> l += RgbFilter.createGrayscaleFilter()
-        Filter.Noir -> { l += RgbFilter.createGrayscaleFilter(); l += Contrast(0.3f) }
-        Filter.Invert -> l += RgbFilter.createInvertedFilter()
-        Filter.Sepia -> l += sepiaMatrix
-        Filter.Vintage -> {
-            l += HslAdjustment.Builder().adjustSaturation(-30f).build()
-            l += RgbAdjustment.Builder().setRedScale(1.1f).setBlueScale(0.85f).build()
+    if (!bypassGrading) {
+        if (c.brightness != 0f) l += Brightness(c.brightness)
+        if (c.contrast != 0f) l += Contrast(c.contrast)
+        if (c.saturation != 0f || c.hue != 0f) {
+            l += HslAdjustment.Builder().adjustHue(c.hue * 180f).adjustSaturation(c.saturation * 100f).build()
         }
-        Filter.Cinema -> {
-            l += RgbAdjustment.Builder().setRedScale(1.08f).setGreenScale(0.97f).setBlueScale(1.05f).build()
-            l += Contrast(0.2f)
-            l += HslAdjustment.Builder().adjustSaturation(10f).build()
+        if (c.warmth != 0f) {
+            l += RgbAdjustment.Builder()
+                .setRedScale(1f + 0.3f * c.warmth)
+                .setBlueScale(1f - 0.3f * c.warmth)
+                .build()
         }
-        Filter.Warm -> l += RgbAdjustment.Builder().setRedScale(1.15f).setBlueScale(0.88f).build()
-        Filter.Cool -> l += RgbAdjustment.Builder().setRedScale(0.88f).setBlueScale(1.15f).build()
-        Filter.Vivid -> {
-            l += HslAdjustment.Builder().adjustSaturation(40f).build()
-            l += Contrast(0.15f)
+        when (c.filter) {
+            Filter.None -> {}
+            Filter.Gray -> l += RgbFilter.createGrayscaleFilter()
+            Filter.Noir -> { l += RgbFilter.createGrayscaleFilter(); l += Contrast(0.3f) }
+            Filter.Invert -> l += RgbFilter.createInvertedFilter()
+            Filter.Sepia -> l += sepiaMatrix
+            Filter.Vintage -> {
+                l += HslAdjustment.Builder().adjustSaturation(-30f).build()
+                l += RgbAdjustment.Builder().setRedScale(1.1f).setBlueScale(0.85f).build()
+            }
+            Filter.Cinema -> {
+                l += RgbAdjustment.Builder().setRedScale(1.08f).setGreenScale(0.97f).setBlueScale(1.05f).build()
+                l += Contrast(0.2f)
+                l += HslAdjustment.Builder().adjustSaturation(10f).build()
+            }
+            Filter.Warm -> l += RgbAdjustment.Builder().setRedScale(1.15f).setBlueScale(0.88f).build()
+            Filter.Cool -> l += RgbAdjustment.Builder().setRedScale(0.88f).setBlueScale(1.15f).build()
+            Filter.Vivid -> {
+                l += HslAdjustment.Builder().adjustSaturation(40f).build()
+                l += Contrast(0.15f)
+            }
+            Filter.Fade -> {
+                l += Contrast(-0.25f)
+                l += Brightness(0.08f)
+                l += HslAdjustment.Builder().adjustSaturation(-20f).build()
+            }
+            Filter.Pop -> {
+                l += HslAdjustment.Builder().adjustSaturation(60f).build()
+                l += Contrast(0.2f)
+            }
+            Filter.TealOrange -> {
+                l += RgbAdjustment.Builder().setRedScale(1.14f).setGreenScale(1.01f).setBlueScale(0.92f).build()
+                l += Contrast(0.18f)
+                l += HslAdjustment.Builder().adjustSaturation(18f).build()
+            }
+            Filter.Kodak -> {
+                l += RgbAdjustment.Builder().setRedScale(1.08f).setGreenScale(1.02f).setBlueScale(0.94f).build()
+                l += Contrast(0.22f)
+                l += Brightness(0.03f)
+            }
+            Filter.Moody -> {
+                l += HslAdjustment.Builder().adjustSaturation(-28f).build()
+                l += Contrast(0.25f)
+                l += Brightness(-0.06f)
+            }
         }
-        Filter.Fade -> {
-            l += Contrast(-0.25f)
-            l += Brightness(0.08f)
-            l += HslAdjustment.Builder().adjustSaturation(-20f).build()
-        }
-        Filter.Pop -> {
-            l += HslAdjustment.Builder().adjustSaturation(60f).build()
-            l += Contrast(0.2f)
-        }
-        Filter.TealOrange -> {
-            l += RgbAdjustment.Builder().setRedScale(1.14f).setGreenScale(1.01f).setBlueScale(0.92f).build()
-            l += Contrast(0.18f)
-            l += HslAdjustment.Builder().adjustSaturation(18f).build()
-        }
-        Filter.Kodak -> {
-            l += RgbAdjustment.Builder().setRedScale(1.08f).setGreenScale(1.02f).setBlueScale(0.94f).build()
-            l += Contrast(0.22f)
-            l += Brightness(0.03f)
-        }
-        Filter.Moody -> {
-            l += HslAdjustment.Builder().adjustSaturation(-28f).build()
-            l += Contrast(0.25f)
-            l += Brightness(-0.06f)
-        }
-    }
 
-    val parsedLut = c.lutPath?.let { LutParser.parseCubeFile(it, c.lutName) }
-    val glGrade = CinematicGradeGlEffect(
-        blur = c.blur,
-        sharpen = c.sharpen,
-        glow = c.glow,
-        vignette = c.vignette,
-        shadows = c.shadows,
-        highlights = c.highlights,
-        chromaKeyEnabled = c.chromaKeyEnabled,
-        chromaKeyColor = c.chromaKeyColor,
-        chromaKeyTolerance = c.chromaKeyTolerance,
-        maskShape = c.maskShape,
-        maskFeather = c.maskFeather,
-        lut = parsedLut,
-        lutIntensity = c.lutIntensity
-    )
-    if (!glGrade.isNoOp(c.width, c.height)) {
-        l += glGrade
+        val parsedLut = c.lutPath?.let { LutParser.parseCubeFile(it, c.lutName) }
+        val glGrade = CinematicGradeGlEffect(
+            blur = c.blur,
+            sharpen = c.sharpen,
+            glow = c.glow,
+            vignette = c.vignette,
+            shadows = c.shadows,
+            highlights = c.highlights,
+            exposure = c.exposure,
+            whites = c.whites,
+            blacks = c.blacks,
+            vibrance = c.vibrance,
+            tint = c.tint,
+            gamma = c.gamma,
+            grain = c.grain,
+            colorFade = c.colorFade,
+            redGain = c.redGain,
+            greenGain = c.greenGain,
+            blueGain = c.blueGain,
+            shadowTintWarmth = c.shadowTintWarmth,
+            highlightTintWarmth = c.highlightTintWarmth,
+            chromaticAberration = c.chromaticAberration,
+            pixelation = c.pixelation,
+            glitch = c.glitch,
+            lightLeak = c.lightLeak,
+            posterize = c.posterize,
+            vhs = c.vhs,
+            motionBlur = c.motionBlur,
+            chromaKeyEnabled = c.chromaKeyEnabled,
+            chromaKeyColor = c.chromaKeyColor,
+            chromaKeyTolerance = c.chromaKeyTolerance,
+            maskShape = c.maskShape,
+            maskFeather = c.maskFeather,
+            maskInverted = c.maskInverted,
+            maskExpansion = c.maskExpansion,
+            lut = parsedLut,
+            lutIntensity = c.lutIntensity
+        )
+        if (!glGrade.isNoOp(c.width, c.height)) {
+            l += glGrade
+        }
     }
 
     if (forExport) l += transitionAndFadeEffects(c)
@@ -686,9 +840,12 @@ fun buildVideoEffects(
     if (presentation != null) l += presentation
 
     val allOverlays = mutableListOf<TextureOverlay>()
+    if (forExport && !fillFrame && canvasBackground.mode != CanvasBackgroundMode.Black) {
+        createCanvasBackgroundOverlay(c, outputWidth, outputHeight, canvasBackground)?.let { allOverlays += it }
+    }
     if (forExport && pipClips.isNotEmpty()) {
         val sortedPips = pipClips
-            .filter { it.outputMs > 0L }
+            .filter { it.visible && it.outputMs > 0L }
             .sortedBy { it.zIndex }
         for (pip in sortedPips) {
             val effectiveOffsetMs = if (pip.offsetMs >= projectTotalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
@@ -741,6 +898,9 @@ fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().ap
  * keyframe interpolation, and visibility windows.
  */
 fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlaySettings {
+    if (!pip.visible) {
+        return OverlaySettings.Builder().setAlphaScale(0f).setScale(0.001f, 0.001f).build()
+    }
     val startUs = pip.offsetMs * 1000L
     val durUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
     val endUs = startUs + durUs
@@ -800,12 +960,49 @@ fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
 }
 
 /**
+ * Returns true when a project requires zero visual effects, overlays, scaling, or multi-track
+ * audio mixing so Media3 Transformer can perform fast clean-cut stream-copy transmuxing.
+ */
+fun canLosslessTransmux(
+    clips: List<Clip>,
+    pipClips: List<PipClip>,
+    tracks: List<AudioTrack>,
+    aspect: Aspect,
+    fill: Boolean,
+    fps: Int,
+    canvasBackground: CanvasBackground = CanvasBackground()
+): Boolean {
+    if (clips.size != 1 || pipClips.isNotEmpty() || tracks.isNotEmpty()) return false
+    if (aspect != Aspect.Original || fill || fps > 0 || canvasBackground.mode != CanvasBackgroundMode.Black) return false
+    val c = clips.first()
+    if (c.isImage || c.speed != 1f || c.muted || c.volume != 1f) return false
+    if (c.rotation != 0 || c.flipH || c.flipV || c.zoom != 1f) return false
+    if (c.cropL > 0f || c.cropR > 0f || c.cropT > 0f || c.cropB > 0f) return false
+    if (c.filter != Filter.None || c.anim != Anim.None || c.transitionType != TransitionType.None) return false
+    if (c.fadeInMs > 0L || c.fadeOutMs > 0L || c.layers.isNotEmpty() || c.keyframes.isNotEmpty()) return false
+    val gradeNoOp = CinematicGradeGlEffect(
+        blur = c.blur, sharpen = c.sharpen, glow = c.glow, vignette = c.vignette,
+        shadows = c.shadows, highlights = c.highlights, exposure = c.exposure,
+        whites = c.whites, blacks = c.blacks, vibrance = c.vibrance, tint = c.tint,
+        gamma = c.gamma, grain = c.grain, colorFade = c.colorFade,
+        redGain = c.redGain, greenGain = c.greenGain, blueGain = c.blueGain,
+        shadowTintWarmth = c.shadowTintWarmth, highlightTintWarmth = c.highlightTintWarmth,
+        chromaticAberration = c.chromaticAberration, pixelation = c.pixelation,
+        glitch = c.glitch, lightLeak = c.lightLeak, posterize = c.posterize,
+        vhs = c.vhs, motionBlur = c.motionBlur,
+        chromaKeyEnabled = c.chromaKeyEnabled, maskShape = c.maskShape,
+        lut = c.lutPath?.let { Lut3D("check", 2, FloatArray(24)) }
+    ).isNoOp(c.width, c.height)
+    return gradeNoOp && c.brightness == 0f && c.contrast == 0f && c.saturation == 0f && c.warmth == 0f && c.hue == 0f
+}
+
+/**
  * Builds the complete Media3 Composition for export:
  * - Composites all active Picture-in-Picture (PiP) video and photo overlays directly onto the
  *   main video sequence via [createPipBitmapOverlay] inside [OverlayEffect], guaranteeing that
  *   PiP tracks render reliably in the final exported MP4 across all devices and color spaces.
  * - Mixes unmuted PiP video audio tracks and independent Audio Studio tracks with fades, EQ,
- *   ducking, noise reduction, voice enhancement, and volume automation.
+ *   ducking, noise reduction, voice enhancement, stereo pan, echo, pitch/speed, and volume automation.
  */
 fun buildComposition(
     ctx: Context,
@@ -816,12 +1013,17 @@ fun buildComposition(
     tracks: List<AudioTrack>,
     pipClips: List<PipClip> = emptyList(),
     fps: Int = 0,
-    pipFallbacks: Map<Long, Bitmap> = emptyMap()
+    pipFallbacks: Map<Long, Bitmap> = emptyMap(),
+    canvasBackground: CanvasBackground = CanvasBackground(),
+    fillFrame: Boolean = false
 ): Composition {
     val totalMs = clips.sumOf { it.outputMs }.coerceAtLeast(100L)
     val activePips = pipClips
-        .filter { it.outputMs > 0L }
+        .filter { it.visible && it.outputMs > 0L }
         .sortedBy { it.zIndex }
+
+    val transmuxOnly = canLosslessTransmux(clips, activePips, tracks, Aspect.Original, fillFrame, fps, canvasBackground) &&
+        clips.firstOrNull()?.let { it.width == outputWidth && it.height == outputHeight } == true
 
     var clipStartCursorMs = 0L
     val mainItems = clips.map { c ->
@@ -843,7 +1045,7 @@ fun buildComposition(
                 ).build()
             EditedMediaItem.Builder(mi).setRemoveAudio(c.muted)
         }
-        val videoEffects = buildVideoEffects(
+        val videoEffects = if (transmuxOnly) emptyList() else buildVideoEffects(
             ctx = ctx,
             c = c,
             presentation = presentation,
@@ -854,7 +1056,9 @@ fun buildComposition(
             projectTotalMs = totalMs,
             outputWidth = outputWidth,
             outputHeight = outputHeight,
-            pipFallbacks = pipFallbacks
+            pipFallbacks = pipFallbacks,
+            canvasBackground = canvasBackground,
+            fillFrame = fillFrame
         )
         builder.setEffects(Effects(buildAudioProcessors(c), videoEffects)).build()
     }
@@ -903,33 +1107,39 @@ fun buildComposition(
         sequences += EditedMediaItemSequence(pipAudioItems)
     }
 
+    val anySolo = tracks.any { it.solo && !it.muted }
+    val activeTracks = tracks.filter { !it.muted && (!anySolo || it.solo) }
+
     // Collect voiceover windows for automatic audio ducking on music tracks
-    val duckWindows = tracks
+    val duckWindows = activeTracks
         .filter { it.isVoiceover }
         .map { vo ->
+            val effectiveOff = (vo.offsetMs + vo.delayMs).coerceAtLeast(0L)
             val len = if (vo.durationMs > 0L) vo.durationMs else totalMs
-            DuckWindow(vo.offsetMs, (vo.offsetMs + len).coerceAtMost(totalMs))
+            DuckWindow(effectiveOff, (effectiveOff + len).coerceAtMost(totalMs))
         }
 
     var loopUsed = false
-    for (t in tracks) {
-        if (t.offsetMs >= totalMs) continue
+    for (t in activeTracks) {
+        val effectiveOffsetMs = (t.offsetMs + t.delayMs).coerceAtLeast(0L)
+        if (effectiveOffsetMs >= totalMs) continue
         val audioItems = mutableListOf<EditedMediaItem>()
-        if (t.offsetMs > 0L) {
-            audioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, t.offsetMs))))
+        if (effectiveOffsetMs > 0L) {
+            audioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
                 .setRemoveVideo(true)
                 .build()
         }
-        val loop = t.loop && t.offsetMs == 0L && !loopUsed
+        val loop = t.loop && effectiveOffsetMs == 0L && !loopUsed
         if (loop) loopUsed = true
 
-        val availableWindow = (totalMs - t.offsetMs).coerceAtLeast(100L)
-        val explicitEnd = if (t.trimEndMs > t.trimStartMs) minOf(t.trimEndMs, t.trimStartMs + availableWindow) else t.trimStartMs + availableWindow
+        val availableWindow = (totalMs - effectiveOffsetMs).coerceAtLeast(100L)
+        val explicitEnd = if (t.trimEndMs > t.trimStartMs) minOf(t.trimEndMs, t.trimStartMs + (availableWindow * t.speed).toLong())
+        else t.trimStartMs + (availableWindow * t.speed).toLong()
         val clipping = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(t.trimStartMs)
         if (!loop) clipping.setEndPositionMs(explicitEnd)
         val mi = MediaItem.Builder().setUri(t.uri).setClippingConfiguration(clipping.build()).build()
 
-        val trackDurMs = if (loop) totalMs else (explicitEnd - t.trimStartMs).coerceAtLeast(100L)
+        val trackDurMs = if (loop) totalMs else ((explicitEnd - t.trimStartMs) / t.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(100L)
         val studioProc = StudioAudioProcessor(
             totalDurationMs = trackDurMs,
             baseVolume = t.volume,
@@ -942,12 +1152,22 @@ fun buildComposition(
             eqBassDb = t.eqBassDb,
             eqMidDb = t.eqMidDb,
             eqTrebleDb = t.eqTrebleDb,
-            volumePoints = t.volumePoints
+            volumePoints = t.volumePoints,
+            pan = t.pan,
+            echoAmount = t.echoAmount,
+            compressorAmount = t.compressorAmount,
+            reverbAmount = t.reverbAmount
         )
-        val procs: List<AudioProcessor> = when {
-            !studioProc.isNoOp() -> listOf(studioProc)
-            t.volume != 1f -> listOf(volumeProcessor(t.volume))
-            else -> emptyList()
+        val procs = mutableListOf<AudioProcessor>()
+        if (t.speed != 1f || t.pitch != 1f) {
+            procs += SonicAudioProcessor().apply {
+                setSpeed(t.speed)
+                setPitch(t.pitch)
+            }
+        }
+        when {
+            !studioProc.isNoOp() -> procs += studioProc
+            t.volume != 1f -> procs += volumeProcessor(t.volume)
         }
         audioItems += EditedMediaItem.Builder(mi)
             .setRemoveVideo(true)
@@ -960,3 +1180,4 @@ fun buildComposition(
         .experimentalSetForceAudioTrack(true)
         .build()
 }
+

@@ -28,16 +28,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -102,6 +107,7 @@ fun TimelineView(
     vm: EditorViewModel,
     pos: Long,
     dpPerSec: Float,
+    multiSelectMode: Boolean = false,
     tick: () -> Unit,
     onAdd: () -> Unit,
     onAddPip: () -> Unit = {},
@@ -166,10 +172,44 @@ fun TimelineView(
 
         Box(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(vertical = 8.dp)) {
             Column(Modifier.padding(start = half, end = half), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // 0. CapCut Time Ruler with MM:SS labels & sub-second ticks
+                // 0. CapCut Time Ruler with MM:SS labels, sub-second ticks & clickable Marker Pins
                 val totalSec = ((vm.totalMs / 1000L) + 3L).coerceAtLeast(5L).toInt()
                 val rulerWidthDp = maxOf(totalDp, totalSec * dpPerSec)
-                TimeRuler(rulerWidthDp.dp, dpPerSec, totalSec)
+                Box(Modifier.width(rulerWidthDp.dp).height(20.dp)) {
+                    TimeRuler(rulerWidthDp.dp, dpPerSec, totalSec)
+                    vm.markers.forEach { m ->
+                        val mxDp = (m.timeMs / 1000f) * dpPerSec
+                        if (m.isBeat) {
+                            Box(
+                                Modifier
+                                    .offset(x = (mxDp - 4f).coerceAtLeast(0f).dp, y = 4.dp)
+                                    .size(9.dp, 9.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Color(m.color))
+                                    .clickable { tick(); vm.jumpToMarker(m) }
+                                    .testTag("timeline_beat_${m.id}")
+                            )
+                        } else {
+                            Box(
+                                Modifier
+                                    .offset(x = (mxDp - 6f).coerceAtLeast(0f).dp, y = 0.dp)
+                                    .size(14.dp, 18.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(Color(m.color).copy(alpha = 0.9f))
+                                    .clickable { tick(); vm.jumpToMarker(m) }
+                                    .testTag("timeline_marker_${m.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Bookmark,
+                                    contentDescription = m.label,
+                                    tint = Color.Black,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // 1. Main Video & Photo Filmstrip Track (with Transition Junctions + Add button)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -180,6 +220,7 @@ fun TimelineView(
                                 c = c,
                                 w = widths[i].dp,
                                 dpPerSec = dpPerSec,
+                                multiSelectMode = multiSelectMode,
                                 tick = tick,
                                 onTrimming = { trimming = it }
                             )
@@ -320,40 +361,101 @@ fun TimelineView(
             }
         }
 
-        // Left floating CapCut Track Header Gutter (Mute Main Track Audio + Track Count Badges)
+        // Left floating CapCut Track Header Gutter (Mute Main Track Audio + Track Lock Toggles)
         if (vm.clips.isNotEmpty()) {
             Column(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(start = 6.dp, top = 26.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xE610131C))
-                        .border(0.8.dp, if (allMainMuted) StudioPipCoral else StudioBorder, RoundedCornerShape(8.dp))
-                        .clickable {
-                            tick()
-                            vm.toggleMuteAllMainClips()
-                        }
-                        .padding(horizontal = 7.dp, vertical = 5.dp)
-                        .testTag("timeline_mute_main_track_button"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon(
-                        if (allMainMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                        contentDescription = if (allMainMuted) "Unmute main track" else "Mute main track",
-                        tint = if (allMainMuted) StudioPipCoral else Color.White,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        if (allMainMuted) "Muted" else "Clip",
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (allMainMuted) StudioPipCoral else Color.White
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xE610131C))
+                            .border(0.8.dp, if (allMainMuted) StudioPipCoral else StudioBorder, RoundedCornerShape(8.dp))
+                            .clickable {
+                                tick()
+                                vm.toggleMuteAllMainClips()
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .testTag("timeline_mute_main_track_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            if (allMainMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (allMainMuted) "Unmute main track" else "Mute main track",
+                            tint = if (allMainMuted) StudioPipCoral else Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            if (allMainMuted) "Muted" else "Clip",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (allMainMuted) StudioPipCoral else Color.White
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xE610131C))
+                            .border(0.8.dp, if (vm.trackLockedMain) StudioAccentAmber else StudioBorder, RoundedCornerShape(8.dp))
+                            .clickable { tick(); vm.trackLockedMain = !vm.trackLockedMain }
+                            .padding(5.dp)
+                            .testTag("timeline_lock_main_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (vm.trackLockedMain) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = "Lock main track",
+                            tint = if (vm.trackLockedMain) StudioAccentAmber else StudioTextSecondary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+                if (vm.pipClips.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xE610131C))
+                            .border(0.8.dp, if (vm.trackLockedPip) StudioAccentAmber else StudioPipCoral.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
+                            .clickable { tick(); vm.trackLockedPip = !vm.trackLockedPip }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                            .testTag("timeline_lock_pip_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            if (vm.trackLockedPip) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = "Lock PiP track",
+                            tint = if (vm.trackLockedPip) StudioAccentAmber else StudioPipCoral,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text("PiP", fontSize = 8.sp, color = Color.White)
+                    }
+                }
+                if (vm.audioTracks.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xE610131C))
+                            .border(0.8.dp, if (vm.trackLockedAudio) StudioAccentAmber else StudioAudioEmerald.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
+                            .clickable { tick(); vm.trackLockedAudio = !vm.trackLockedAudio }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                            .testTag("timeline_lock_audio_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            if (vm.trackLockedAudio) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = "Lock audio tracks",
+                            tint = if (vm.trackLockedAudio) StudioAccentAmber else StudioAudioEmerald,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text("Aud", fontSize = 8.sp, color = Color.White)
+                    }
                 }
             }
         }
@@ -444,10 +546,12 @@ private fun ClipTile(
     c: Clip,
     w: Dp,
     dpPerSec: Float,
+    multiSelectMode: Boolean,
     tick: () -> Unit,
     onTrimming: (Boolean) -> Unit
 ) {
     val sel = c.id == vm.selectedId
+    val isBatchSel = c.id in vm.multiSelectedIds
     var dragging by remember { mutableStateOf(false) }
 
     Box(
@@ -457,12 +561,22 @@ private fun ClipTile(
             .clip(RoundedCornerShape(8.dp))
             .background(StudioSurfaceElevated)
             .border(
-                BorderStroke(if (sel) 2.dp else 1.dp, if (sel) StudioPrimary else StudioBorder),
+                BorderStroke(
+                    if (sel || isBatchSel) 2.dp else 1.dp,
+                    when {
+                        isBatchSel -> StudioAccentAmber
+                        sel -> StudioPrimary
+                        else -> StudioBorder
+                    }
+                ),
                 RoundedCornerShape(8.dp)
             )
-            .pointerInput(c.id, sel, c.trimmedMs) {
+            .pointerInput(c.id, sel, c.trimmedMs, multiSelectMode) {
                 detectTapGestures { off ->
-                    if (!sel) {
+                    if (multiSelectMode) {
+                        tick()
+                        vm.toggleMultiSelectClip(c.id)
+                    } else if (!sel) {
                         vm.selectedId = c.id
                         vm.stopPlayAll()
                     } else if (!c.isImage) {
@@ -485,13 +599,19 @@ private fun ClipTile(
                 )
             }
     ) {
-        // Multi-thumbnail CapCut filmstrip across the clip width
-        vm.thumbs[c.id]?.let { bmp ->
+        // Real multi-frame sampled filmstrip across the clip width
+        val strip = vm.clipFilmstrips[c.id]
+        val fallbackThumb = vm.thumbs[c.id]
+        if (!strip.isNullOrEmpty() || fallbackThumb != null) {
             val tileCount = (w.value / 42f).toInt().coerceIn(1, 18)
             Row(Modifier.fillMaxSize()) {
-                repeat(tileCount) {
+                repeat(tileCount) { idx ->
+                    val frameBmp = if (!strip.isNullOrEmpty()) {
+                        val fIdx = ((idx.toFloat() / tileCount.coerceAtLeast(1)) * strip.size).toInt().coerceIn(0, strip.lastIndex)
+                        strip[fIdx]
+                    } else fallbackThumb!!
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = frameBmp.asImageBitmap(),
                         contentDescription = "Clip filmstrip frame",
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         contentScale = ContentScale.Crop
@@ -518,14 +638,24 @@ private fun ClipTile(
             }
         }
 
-        // Top badges (group / LUT / filter)
+        // Top badges (multi-select / group / LUT / REV)
         Row(
             Modifier.align(Alignment.TopStart).padding(start = if (sel) 20.dp else 4.dp, top = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
+            if (isBatchSel) {
+                Box(Modifier.background(StudioAccentAmber, RoundedCornerShape(4.dp)).padding(2.dp)) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = "Batch selected", tint = Color.Black, modifier = Modifier.size(10.dp))
+                }
+            }
             if (c.groupId != null) {
                 Box(Modifier.background(Color(0xCC5B8CFF), RoundedCornerShape(4.dp)).padding(2.dp)) {
                     Icon(Icons.Rounded.Link, contentDescription = "Grouped clip", tint = Color.White, modifier = Modifier.size(10.dp))
+                }
+            }
+            if (c.reversed) {
+                Box(Modifier.background(StudioPipCoral, RoundedCornerShape(4.dp)).padding(horizontal = 3.dp, vertical = 1.dp)) {
+                    Text("REV", fontSize = 8.sp, color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
             if (c.lutName != null) {
@@ -545,7 +675,7 @@ private fun ClipTile(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (c.muted) Icon(Icons.Rounded.VolumeOff, contentDescription = "Muted", tint = StudioPipCoral, modifier = Modifier.size(10.dp))
+            if (c.muted) Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = "Muted", tint = StudioPipCoral, modifier = Modifier.size(10.dp))
             if (c.speed != 1f) Text(String.format(Locale.US, "%.1fx", c.speed), fontSize = 9.sp, color = StudioAccentAmber, fontWeight = FontWeight.Bold)
             Text(fmt(c.outputMs), style = MaterialTheme.typography.labelSmall, color = Color.White)
         }
@@ -716,9 +846,17 @@ private fun PipTimelineBar(
                     color = Color.White,
                     maxLines = 1
                 )
+                if (!pip.visible) {
+                    Icon(
+                        Icons.Rounded.VisibilityOff,
+                        contentDescription = "PiP track hidden",
+                        tint = StudioTextSecondary,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
                 if (!pip.isImage) {
                     Icon(
-                        if (pip.muted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        if (pip.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = if (pip.muted) "PiP audio muted" else "PiP audio active",
                         tint = if (pip.muted) StudioTextSecondary else Color.White,
                         modifier = Modifier.size(11.dp)
@@ -934,8 +1072,14 @@ private fun AudioTimelineBar(
                     tint = Color.White,
                     modifier = Modifier.size(12.dp)
                 )
-                Text(track.name.take(20), style = MaterialTheme.typography.labelSmall, maxLines = 1, color = Color.White)
-                if (track.duckingAmount > 0.05f || track.voiceEnhance || track.noiseReduction > 0.05f) {
+                Text(track.name.take(18), style = MaterialTheme.typography.labelSmall, maxLines = 1, color = Color.White)
+                if (track.muted) {
+                    Text("M", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = StudioPipCoral)
+                }
+                if (track.solo) {
+                    Text("S", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = StudioAccentAmber)
+                }
+                if (track.duckingAmount > 0.05f || track.voiceEnhance || track.noiseReduction > 0.05f || track.echoAmount > 0.05f) {
                     Icon(Icons.Rounded.GraphicEq, contentDescription = "DSP active", tint = StudioAccentAmber, modifier = Modifier.size(11.dp))
                 }
                 Spacer(Modifier.weight(1f))

@@ -35,7 +35,13 @@ object DeviceCapabilitiesProbe {
         val hasSwFallback = h264Encoders.any { !isHardwareEncoder(it) }
         val supportsH265 = h265Encoders.isNotEmpty()
 
-        val candidateResolutions = listOf(480 to (854 to 480), 720 to (1280 to 720), 1080 to (1920 to 1080), 2160 to (3840 to 2160))
+        val candidateResolutions = listOf(
+            480 to (854 to 480),
+            720 to (1280 to 720),
+            1080 to (1920 to 1080),
+            1440 to (2560 to 1440),
+            2160 to (3840 to 2160)
+        )
         val supportedRes = mutableListOf<Int>()
         for ((label, dims) in candidateResolutions) {
             val (w, h) = dims

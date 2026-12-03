@@ -24,8 +24,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,10 +35,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -47,9 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.app.videoeditor.ui.*
 import com.app.videoeditor.ui.theme.*
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class Tool(val title: String) {
@@ -90,6 +94,10 @@ fun EditorScreen(vm: EditorViewModel) {
     var tool by remember { mutableStateOf<Tool?>(null) }
     var dpPerSec by remember { mutableFloatStateOf(42f) }
     var showProjects by remember { mutableStateOf(false) }
+    var showMediaHub by remember { mutableStateOf(false) }
+    var showMissingDialog by remember { mutableStateOf(false) }
+    var multiSelectMode by remember { mutableStateOf(false) }
+    var pendingRelink by remember { mutableStateOf<MissingMediaRef?>(null) }
     var kfSel by remember { mutableIntStateOf(0) }
     val clip = vm.selected
     var pos by remember { mutableLongStateOf(0L) }
@@ -97,9 +105,12 @@ fun EditorScreen(vm: EditorViewModel) {
     var playing by remember { mutableStateOf(false) }
     val view = LocalView.current
 
-    BackHandler(enabled = tool != null || showProjects) {
+    BackHandler(enabled = tool != null || showProjects || showMediaHub || showMissingDialog || multiSelectMode) {
         when {
+            showMissingDialog -> showMissingDialog = false
+            showMediaHub -> showMediaHub = false
             showProjects -> showProjects = false
+            multiSelectMode -> { multiSelectMode = false; vm.clearMultiSelection() }
             tool != null -> tool = null
         }
     }
@@ -111,6 +122,7 @@ fun EditorScreen(vm: EditorViewModel) {
             playing = vm.player.isPlaying
             val activeTimelineMs = if (vm.previewAll) projPos else vm.currentProjectCursorMs()
             vm.syncPipPlayback(activeTimelineMs, playing)
+            vm.syncAudioPreview(activeTimelineMs, playing)
             delay(80)
         }
     }
@@ -118,9 +130,9 @@ fun EditorScreen(vm: EditorViewModel) {
         view.keepScreenOn = vm.export is ExportState.Running || playing
     }
     val kfKey = if (clip != null && clip.keyframes.isNotEmpty() && !playing) pos / 80 else -1L
-    LaunchedEffect(clip, kfKey) {
+    LaunchedEffect(clip, kfKey, vm.bypassGrading) {
         if (clip != null) {
-            delay(100)
+            delay(80)
             val frac = if (clip.keyframes.isNotEmpty() && !playing && !clip.isImage)
                 (pos.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f) else -1f
             vm.applyPreview(clip, frac)
@@ -129,8 +141,11 @@ fun EditorScreen(vm: EditorViewModel) {
     LaunchedEffect(vm.selectedPip) {
         vm.applyPipPreview(vm.selectedPip)
     }
-    LaunchedEffect(vm.clips.map { it.uri }, vm.audioTracks.map { it.uri }, vm.pipClips.map { it.uri }) {
-        vm.clips.filter { !it.isImage }.forEach { vm.ensureWaveform(it.uri) }
+    LaunchedEffect(vm.clips.map { Triple(it.id, it.startMs, it.endMs) }, vm.audioTracks.map { it.uri }, vm.pipClips.map { it.uri }) {
+        vm.clips.filter { !it.isImage }.forEach {
+            vm.ensureWaveform(it.uri)
+            vm.ensureClipFilmstrip(it)
+        }
         vm.audioTracks.forEach { vm.ensureWaveform(it.uri) }
         vm.pipClips.filter { !it.isImage }.forEach { vm.ensureWaveform(it.uri) }
     }
@@ -144,6 +159,12 @@ fun EditorScreen(vm: EditorViewModel) {
         uris.forEach { u -> runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         vm.addUris(uris)
     }
+    val replaceClipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u ->
+        if (u != null) {
+            runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            vm.replaceSelectedClipMedia(u)
+        }
+    }
     val pickPipMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
         uris.forEach { u -> runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         vm.addPipUris(uris)
@@ -154,8 +175,25 @@ fun EditorScreen(vm: EditorViewModel) {
             vm.addAudio(u)
         }
     }
+    val relinkDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        val ref = pendingRelink
+        pendingRelink = null
+        if (u != null && ref != null) {
+            runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            vm.relinkMedia(ref.kind, ref.itemId, u)
+        }
+    }
+    val backupExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
+        if (u != null) vm.exportProjectBackup(u)
+    }
+    val backupImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) vm.importProjectBackup(u)
+    }
     val pickLut = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) vm.importLut(u)
+    }
+    val pickFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) vm.importCustomFont(u)
     }
     val pickSrt = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) vm.importSrt(u)
@@ -181,7 +219,8 @@ fun EditorScreen(vm: EditorViewModel) {
     fun dictateCaption() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak caption for current clip")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, vm.speechLanguageTag)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak caption (${vm.speechLanguageTag})")
         }
         runCatching { speechLauncher.launch(intent) }
             .onFailure { Toast.makeText(ctx, "Speech recognition service unavailable on this device", Toast.LENGTH_SHORT).show() }
@@ -195,215 +234,364 @@ fun EditorScreen(vm: EditorViewModel) {
     fun addPipMedia() = pickPipMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
     fun tick() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
 
-    Column(
+    BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(StudioBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
-    ) {
-        // ---------- Top studio bar ----------
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(StudioSurface)
-                .border(0.5.dp, StudioBorder)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Column(
-                Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { showProjects = true }
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .testTag("projects_header_button")
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(vm.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Open projects", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.key) {
+                    Key.Spacebar -> { vm.togglePlay(); true }
+                    Key.DirectionLeft -> { vm.stepFrame(-1); true }
+                    Key.DirectionRight -> { vm.stepFrame(1); true }
+                    Key.S -> { vm.split(); true }
+                    Key.Z -> if (ev.isCtrlPressed) { vm.undo(); true } else false
+                    Key.Y -> if (ev.isCtrlPressed) { vm.redo(); true } else false
+                    else -> false
                 }
-                Text(
-                    if (vm.clips.isEmpty()) "Tap to switch or create projects"
-                    else "${vm.clips.size} clips · ${fmt(vm.totalMs)} · ${vm.quality}p · ${vm.videoCodec.label.substringBefore(' ')}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextSecondary,
-                    maxLines = 1
-                )
             }
-            IconButton(
-                onClick = { vm.magneticSnap = !vm.magneticSnap },
-                modifier = Modifier.testTag("magnetic_snap_toggle")
-            ) {
-                Icon(
-                    Icons.Rounded.AutoFixNormal,
-                    contentDescription = if (vm.magneticSnap) "Magnetic snap enabled" else "Magnetic snap disabled",
-                    tint = if (vm.magneticSnap) StudioAccentAmber else StudioTextSecondary
-                )
-            }
-            Button(
-                onClick = { requestExport() },
-                enabled = vm.clips.isNotEmpty(),
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                modifier = Modifier.testTag("export_button")
-            ) {
-                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Export")
-            }
-        }
+    ) {
+        val isWideTablet = maxWidth >= 840.dp
 
-        // ---------- Flagship live preview canvas (with interactive multi-track PiP) ----------
-        PreviewCanvas(
-            vm = vm,
-            clip = clip,
-            pos = pos,
-            projPos = projPos,
-            modifier = Modifier.weight(1f),
-            onAddMedia = { addMedia() },
-            onSelectPip = { pid ->
-                vm.selectedPipId = pid
-                vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
-                tool = Tool.Pip
-            }
-        )
-
-        // ---------- Transport & timeline zoom/undo bar ----------
-        val totalAll = vm.playlistTotalMs().coerceAtLeast(1)
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(StudioSurface)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = { vm.togglePlay() },
-                enabled = vm.previewAll || (clip != null && !clip.isImage),
-                modifier = Modifier.testTag("play_pause_button")
-            ) {
-                Icon(
-                    if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (playing) "Pause" else "Play",
-                    tint = Color.White
-                )
-            }
-            IconButton(
-                onClick = { vm.playAll() },
-                enabled = vm.clips.any { !it.isImage },
-                modifier = Modifier.testTag("play_all_button")
-            ) {
-                Icon(Icons.Rounded.SkipNext, contentDescription = "Play full timeline", tint = StudioPrimary)
-            }
-            if (vm.previewAll) {
-                Slider(
-                    value = projPos.coerceIn(0, totalAll).toFloat() / totalAll,
-                    onValueChange = { vm.seekProject((it * totalAll).toLong()) },
-                    modifier = Modifier.weight(1f)
-                )
-            } else if (clip != null && !clip.isImage) {
-                val dur = clip.trimmedMs.coerceAtLeast(1)
-                Slider(
-                    value = pos.coerceIn(0, dur).toFloat() / dur,
-                    onValueChange = { vm.scrubTo(clip, (it * dur).toLong()) },
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                Spacer(Modifier.weight(1f))
-            }
-            IconButton(onClick = { dpPerSec = (dpPerSec / 1.35f).coerceAtLeast(12f) }) {
-                Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out timeline", tint = StudioTextSecondary)
-            }
-            IconButton(onClick = { dpPerSec = (dpPerSec * 1.35f).coerceAtMost(160f) }) {
-                Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in timeline", tint = StudioTextSecondary)
-            }
-            IconButton(onClick = { vm.undo() }, enabled = vm.undoCount > 0, modifier = Modifier.testTag("undo_button")) {
-                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo")
-            }
-            IconButton(onClick = { vm.redo() }, enabled = vm.redoCount > 0, modifier = Modifier.testTag("redo_button")) {
-                Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo")
-            }
-        }
-
-        // ---------- Multi-track magnetic timeline ----------
-        TimelineView(
-            vm = vm,
-            pos = pos,
-            dpPerSec = dpPerSec,
-            tick = { tick() },
-            onAdd = { addMedia() },
-            onAddPip = { addPipMedia() },
-            openTool = { tool = it }
-        )
-
-        // ---------- Bottom: Studio toolbar or active inspector panel ----------
-        if (tool == null) {
-            StudioToolbar(
-                vm = vm,
-                clip = clip,
-                openTool = { tick(); tool = it },
-                addMedia = { tick(); addMedia() },
-                tick = { tick() }
-            )
-        } else {
-            Column(
+        Column(Modifier.fillMaxSize()) {
+            // ---------- Top studio bar ----------
+            Row(
                 Modifier
                     .fillMaxWidth()
-                    .height(270.dp)
                     .background(StudioSurface)
                     .border(0.5.dp, StudioBorder)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showProjects = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("projects_header_button")
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(vm.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Open projects", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    Text(
+                        if (vm.clips.isEmpty()) "Tap to switch projects or templates"
+                        else "${vm.clips.size} clips · ${fmt(vm.totalMs)} · ${vm.quality}p · ${vm.videoCodec.label.substringBefore(' ')}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary,
+                        maxLines = 1
+                    )
+                }
+                if (vm.missingMediaRefs.isNotEmpty()) {
+                    IconButton(
+                        onClick = { showMissingDialog = true },
+                        modifier = Modifier.testTag("missing_media_alert_button")
+                    ) {
+                        Icon(Icons.Rounded.BrokenImage, contentDescription = "Relink missing media", tint = StudioPipCoral)
+                    }
+                }
+                IconButton(
+                    onClick = { showMediaHub = true },
+                    modifier = Modifier.testTag("media_hub_button")
+                ) {
+                    Icon(Icons.Rounded.PermMedia, contentDescription = "Media hub", tint = StudioTextSecondary)
+                }
+                IconButton(
+                    onClick = { vm.rippleEditEnabled = !vm.rippleEditEnabled },
+                    modifier = Modifier.testTag("ripple_edit_toggle")
+                ) {
+                    Icon(
+                        Icons.Rounded.LinearScale,
+                        contentDescription = if (vm.rippleEditEnabled) "Ripple edit enabled" else "Ripple edit disabled",
+                        tint = if (vm.rippleEditEnabled) StudioAudioEmerald else StudioTextSecondary
+                    )
+                }
+                IconButton(
+                    onClick = { vm.magneticSnap = !vm.magneticSnap },
+                    modifier = Modifier.testTag("magnetic_snap_toggle")
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoFixNormal,
+                        contentDescription = if (vm.magneticSnap) "Magnetic snap enabled" else "Magnetic snap disabled",
+                        tint = if (vm.magneticSnap) StudioAccentAmber else StudioTextSecondary
+                    )
+                }
+                Button(
+                    onClick = { requestExport() },
+                    enabled = vm.clips.isNotEmpty(),
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("export_button")
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Export")
+                }
+            }
+
+            // ---------- Preview + Tablet Two-Pane Inspector ----------
+            if (isWideTablet && tool != null) {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    PreviewCanvas(
+                        vm = vm,
+                        clip = clip,
+                        pos = pos,
+                        projPos = projPos,
+                        modifier = Modifier.weight(1.25f).fillMaxHeight(),
+                        onAddMedia = { addMedia() },
+                        onSelectPip = { pid ->
+                            vm.selectedPipId = pid
+                            vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
+                            tool = Tool.Pip
+                        }
+                    )
+                    Column(
+                        Modifier
+                            .weight(0.95f)
+                            .fillMaxHeight()
+                            .background(StudioSurface)
+                            .border(0.5.dp, StudioBorder)
+                    ) {
+                        ToolInspectorHeader(tool!!, onClose = { tool = null })
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            ActiveToolPanel(
+                                vm = vm, tool = tool!!, clip = clip, pos = pos, kfSel = kfSel,
+                                onKfSel = { kfSel = it }, onPickPip = { addPipMedia() },
+                                onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
+                                onRecordVoice = { recordVoice() },
+                                onImportLut = { pickLut.launch(arrayOf("*/*")) },
+                                onImportFont = { pickFont.launch(arrayOf("*/*")) },
+                                onDictateCaption = { dictateCaption() },
+                                onImportSrt = { pickSrt.launch(arrayOf("*/*")) },
+                                onExportSrt = { exportSrtLauncher.launch("${vm.projectName.replace(' ', '_')}.srt") }
+                            )
+                        }
+                    }
+                }
+            } else {
+                PreviewCanvas(
+                    vm = vm,
+                    clip = clip,
+                    pos = pos,
+                    projPos = projPos,
+                    modifier = Modifier.weight(1f),
+                    onAddMedia = { addMedia() },
+                    onSelectPip = { pid ->
+                        vm.selectedPipId = pid
+                        vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
+                        tool = Tool.Pip
+                    }
+                )
+            }
+
+            // ---------- Transport & timeline zoom/undo bar ----------
+            val totalAll = vm.playlistTotalMs().coerceAtLeast(1)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(StudioSurface)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { vm.togglePlay() },
+                    enabled = vm.previewAll || (clip != null && !clip.isImage),
+                    modifier = Modifier.testTag("play_pause_button")
+                ) {
+                    Icon(
+                        if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playing) "Pause" else "Play",
+                        tint = Color.White
+                    )
+                }
+                IconButton(
+                    onClick = { vm.playAll() },
+                    enabled = vm.clips.any { !it.isImage },
+                    modifier = Modifier.testTag("play_all_button")
+                ) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Play full timeline", tint = StudioPrimary)
+                }
+                if (vm.previewAll) {
+                    Slider(
+                        value = projPos.coerceIn(0, totalAll).toFloat() / totalAll,
+                        onValueChange = { vm.seekProject((it * totalAll).toLong()) },
+                        modifier = Modifier.weight(1f)
+                    )
+                } else if (clip != null && !clip.isImage) {
+                    val dur = clip.trimmedMs.coerceAtLeast(1)
+                    Slider(
+                        value = pos.coerceIn(0, dur).toFloat() / dur,
+                        onValueChange = { vm.scrubTo(clip, (it * dur).toLong()) },
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                IconButton(onClick = { dpPerSec = (dpPerSec / 1.35f).coerceAtLeast(12f) }) {
+                    Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out timeline", tint = StudioTextSecondary)
+                }
+                IconButton(onClick = { dpPerSec = (dpPerSec * 1.35f).coerceAtMost(160f) }) {
+                    Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in timeline", tint = StudioTextSecondary)
+                }
+                IconButton(onClick = { vm.undo() }, enabled = vm.undoCount > 0, modifier = Modifier.testTag("undo_button")) {
+                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo")
+                }
+                IconButton(onClick = { vm.redo() }, enabled = vm.redoCount > 0, modifier = Modifier.testTag("redo_button")) {
+                    Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo")
+                }
+            }
+
+            // ---------- Batch Multi-Select Action Bar ----------
+            if (multiSelectMode || vm.multiSelectedIds.isNotEmpty()) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .background(StudioSurfaceElevated)
-                        .padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        .border(0.5.dp, StudioAccentAmber.copy(alpha = 0.6f))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(tool!!.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { tool = null }, modifier = Modifier.testTag("close_tool_panel_button")) {
-                        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Done")
+                    Text(
+                        "${vm.multiSelectedIds.size} selected",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioAccentAmber,
+                        fontWeight = FontWeight.Bold
+                    )
+                    AssistChip(onClick = { vm.batchMuteSelected(true) }, label = { Text("Mute") })
+                    AssistChip(onClick = { vm.batchMuteSelected(false) }, label = { Text("Unmute") })
+                    AssistChip(onClick = { vm.batchApplyFilter(Filter.Cinema) }, label = { Text("Cinema") })
+                    if (vm.copiedAttributes != null) {
+                        AssistChip(onClick = { vm.pasteAttributesToSelected() }, label = { Text("Paste Grade") })
                     }
+                    AssistChip(onClick = { vm.batchDeleteSelected() }, label = { Text("Delete", color = StudioDanger) })
+                    TextButton(onClick = { multiSelectMode = false; vm.clearMultiSelection() }) { Text("Done") }
                 }
+            }
+
+            // ---------- Multi-track magnetic timeline ----------
+            TimelineView(
+                vm = vm,
+                pos = pos,
+                dpPerSec = dpPerSec,
+                multiSelectMode = multiSelectMode,
+                tick = { tick() },
+                onAdd = { addMedia() },
+                onAddPip = { addPipMedia() },
+                openTool = { tool = it }
+            )
+
+            // ---------- Bottom: Studio toolbar or phone active inspector ----------
+            if (tool == null || isWideTablet) {
+                StudioToolbar(
+                    vm = vm,
+                    clip = clip,
+                    multiSelectMode = multiSelectMode,
+                    onToggleMultiSelect = { tick(); multiSelectMode = !multiSelectMode; if (!multiSelectMode) vm.clearMultiSelection() },
+                    onReplaceClip = { replaceClipLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                    openTool = { tick(); tool = it },
+                    addMedia = { tick(); addMedia() },
+                    tick = { tick() }
+                )
+            } else {
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .height(270.dp)
+                        .background(StudioSurface)
+                        .border(0.5.dp, StudioBorder)
                 ) {
-                    ActiveToolPanel(
-                        vm = vm,
-                        tool = tool!!,
-                        clip = clip,
-                        pos = pos,
-                        kfSel = kfSel,
-                        onKfSel = { kfSel = it },
-                        onPickPip = { addPipMedia() },
-                        onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
-                        onRecordVoice = { recordVoice() },
-                        onImportLut = { pickLut.launch(arrayOf("*/*")) },
-                        onDictateCaption = { dictateCaption() },
-                        onImportSrt = { pickSrt.launch(arrayOf("*/*")) },
-                        onExportSrt = { exportSrtLauncher.launch("${vm.projectName.replace(' ', '_')}.srt") }
-                    )
+                    ToolInspectorHeader(tool!!, onClose = { tool = null })
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        ActiveToolPanel(
+                            vm = vm,
+                            tool = tool!!,
+                            clip = clip,
+                            pos = pos,
+                            kfSel = kfSel,
+                            onKfSel = { kfSel = it },
+                            onPickPip = { addPipMedia() },
+                            onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
+                            onRecordVoice = { recordVoice() },
+                            onImportLut = { pickLut.launch(arrayOf("*/*")) },
+                            onImportFont = { pickFont.launch(arrayOf("*/*")) },
+                            onDictateCaption = { dictateCaption() },
+                            onImportSrt = { pickSrt.launch(arrayOf("*/*")) },
+                            onExportSrt = { exportSrtLauncher.launch("${vm.projectName.replace(' ', '_')}.srt") }
+                        )
+                    }
                 }
             }
         }
     }
 
-    if (showProjects) ProjectsDialog(vm) { showProjects = false }
+    if (showProjects) {
+        ProjectsProDialog(
+            vm = vm,
+            onBackupExport = { backupExportLauncher.launch("${vm.projectName.replace(' ', '_')}.vproj") },
+            onBackupImport = { backupImportLauncher.launch(arrayOf("application/json", "*/*")) },
+            onOpenMediaLibrary = { showMediaHub = true },
+            onDismiss = { showProjects = false }
+        )
+    }
+    if (showMediaHub) {
+        MediaLibraryDialog(vm = vm, onDismiss = { showMediaHub = false })
+    }
+    if (showMissingDialog && vm.missingMediaRefs.isNotEmpty()) {
+        MissingMediaDialog(
+            vm = vm,
+            onRelink = { ref ->
+                pendingRelink = ref
+                val mime = if (ref.kind == "Audio") arrayOf("audio/*") else arrayOf("video/*", "image/*", "*/*")
+                relinkDocLauncher.launch(mime)
+            },
+            onDismiss = { showMissingDialog = false }
+        )
+    }
     ExportStatusDialog(vm)
+}
+
+@Composable
+private fun ToolInspectorHeader(tool: Tool, onClose: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(StudioSurfaceElevated)
+            .padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(tool.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        TextButton(onClick = onClose, modifier = Modifier.testTag("close_tool_panel_button")) {
+            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Done")
+        }
+    }
 }
 
 @Composable
 private fun StudioToolbar(
     vm: EditorViewModel,
     clip: Clip?,
+    multiSelectMode: Boolean,
+    onToggleMultiSelect: () -> Unit,
+    onReplaceClip: () -> Unit,
     openTool: (Tool) -> Unit,
     addMedia: () -> Unit,
     tick: () -> Unit
@@ -419,18 +607,23 @@ private fun StudioToolbar(
         ToolBtn(Icons.Rounded.Add, "Add", true, StudioPrimary, "tool_add_media") { addMedia() }
         ToolBtn(Icons.Rounded.PictureInPictureAlt, "PiP", clip != null, StudioPipCoral, "tool_pip") { openTool(Tool.Pip) }
         ToolBtn(Icons.Rounded.ContentCut, "Split", clip != null && !clip.isImage, StudioTextPrimary, "tool_split") { tick(); vm.split() }
+        ToolBtn(Icons.Rounded.Replay, if (clip?.reversed == true) "Un-Rev" else "Reverse", clip != null && !clip.isImage && !vm.reversingClip, StudioPipCoral, "tool_reverse") { tick(); vm.reverseSelectedClip() }
+        ToolBtn(Icons.Rounded.AcUnit, "Freeze", clip != null && !clip.isImage, StudioAccentAmber, "tool_freeze") { tick(); vm.freezeFrameAtPlayhead() }
+        ToolBtn(Icons.Rounded.SwapHorizontalCircle, "Replace", clip != null, StudioTextPrimary, "tool_replace") { tick(); onReplaceClip() }
+        ToolBtn(Icons.Rounded.BookmarkAdd, "Marker", clip != null, StudioAccentAmber, "tool_marker") { tick(); vm.addMarkerAtPlayhead() }
+        ToolBtn(Icons.Rounded.Checklist, if (multiSelectMode) "Selecting" else "Batch", vm.clips.size > 1, if (multiSelectMode) StudioAccentAmber else StudioTextPrimary, "tool_batch") { onToggleMultiSelect() }
         ToolBtn(Icons.Rounded.Audiotrack, "Extract Aud", clip != null && !clip.isImage, StudioAudioEmerald, "tool_extract_audio") { tick(); vm.extractAudioFromSelectedClip() }
         ToolBtn(Icons.Rounded.AutoFixHigh, "Effects", clip != null, StudioPrimary, "tool_effects") { openTool(Tool.Effects) }
         ToolBtn(Icons.Rounded.Subtitles, "Captions", clip != null, StudioTextIndigo, "tool_text") { openTool(Tool.Text) }
         ToolBtn(Icons.Rounded.GraphicEq, "Audio", true, StudioAudioEmerald, "tool_audio") { openTool(Tool.Audio) }
         ToolBtn(Icons.Rounded.AutoAwesome, "Smart", true, StudioAccentAmber, "tool_smart") { openTool(Tool.SmartAi) }
-        ToolBtn(Icons.Rounded.CompareArrows, "Trans.", clip != null, StudioTextPrimary, "tool_transition") { openTool(Tool.Transition) }
+        ToolBtn(Icons.AutoMirrored.Rounded.CompareArrows, "Trans.", clip != null, StudioTextPrimary, "tool_transition") { openTool(Tool.Transition) }
         ToolBtn(Icons.Rounded.Speed, "Speed", clip != null && !clip.isImage, StudioTextPrimary, "tool_speed") { openTool(Tool.Speed) }
         ToolBtn(Icons.Rounded.Tune, "Grade", clip != null, StudioTextPrimary, "tool_adjust") { openTool(Tool.Adjust) }
         ToolBtn(Icons.Rounded.ColorLens, "Presets", clip != null, StudioTextPrimary, "tool_filters") { openTool(Tool.Filters) }
         ToolBtn(Icons.Rounded.Diamond, "Keyframes", clip != null, StudioAccentAmber, "tool_keyframes") { openTool(Tool.Keyframes) }
         ToolBtn(Icons.Rounded.Animation, "Motion", clip != null, StudioTextPrimary, "tool_animate") { openTool(Tool.Animate) }
-        ToolBtn(Icons.Rounded.VolumeUp, "Clip Vol", clip != null && !clip.isImage, StudioTextPrimary, "tool_volume") { openTool(Tool.Volume) }
+        ToolBtn(Icons.AutoMirrored.Rounded.VolumeUp, "Clip Vol", clip != null && !clip.isImage, StudioTextPrimary, "tool_volume") { openTool(Tool.Volume) }
         ToolBtn(Icons.Rounded.Gradient, "Fade", clip != null, StudioTextPrimary, "tool_fade") { openTool(Tool.Fade) }
         ToolBtn(Icons.Rounded.Crop, "Crop", clip != null, StudioTextPrimary, "tool_crop") { openTool(Tool.Crop) }
         ToolBtn(Icons.Rounded.CropRotate, "Transform", clip != null, StudioTextPrimary, "tool_transform") { openTool(Tool.Transform) }
@@ -492,6 +685,7 @@ private fun ActiveToolPanel(
     onPickAudio: () -> Unit,
     onRecordVoice: () -> Unit,
     onImportLut: () -> Unit,
+    onImportFont: () -> Unit = {},
     onDictateCaption: () -> Unit,
     onImportSrt: () -> Unit,
     onExportSrt: () -> Unit
@@ -499,14 +693,14 @@ private fun ActiveToolPanel(
     when (tool) {
         Tool.Pip -> PipStudioPanel(vm, onPickPip)
         Tool.Audio -> AudioStudioPanel(vm, onPickAudio, onRecordVoice)
-        Tool.Canvas -> CanvasAndExportPanel(vm)
+        Tool.Canvas -> CanvasBackgroundAndExportPanel(vm)
         Tool.SmartAi -> SmartAiPanel(vm, clip)
         else -> {
             val c = clip ?: return
             val id = c.id
             when (tool) {
                 Tool.Effects -> EffectsPanel(vm, c, onImportLut)
-                Tool.Text -> TextAndCaptionsPanel(vm, c, onDictateCaption, onImportSrt, onExportSrt)
+                Tool.Text -> TextAndCaptionsPanel(vm, c, onDictateCaption, onImportSrt, onExportSrt, onImportFont)
                 Tool.Speed -> {
                     Slide("Playback speed", c.speed, 0.25f..4f, String.format(Locale.US, "%.2fx", c.speed)) { v ->
                         vm.update(id) { it.copy(speed = (v * 20).toInt() / 20f) }
@@ -521,6 +715,18 @@ private fun ActiveToolPanel(
                         AssistChip(onClick = { vm.speedRamp(0) }, label = { Text("Slow-mo middle") })
                         AssistChip(onClick = { vm.speedRamp(1) }, label = { Text("Hero ramp") })
                         AssistChip(onClick = { vm.speedRamp(2) }, label = { Text("Fast rush") })
+                    }
+                    Text("Reverse & Slip Source Window", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { vm.reverseSelectedClip() },
+                            enabled = !vm.reversingClip,
+                            modifier = Modifier.testTag("speed_reverse_button")
+                        ) {
+                            Text(if (vm.reversingClip) "Reversing ${(vm.reverseProgress * 100).toInt()}%" else if (c.reversed) "Restore Forward" else "Reverse Clip")
+                        }
+                        AssistChip(onClick = { vm.slipSelectedClip(-250L) }, label = { Text("Slip -0.25s") })
+                        AssistChip(onClick = { vm.slipSelectedClip(250L) }, label = { Text("Slip +0.25s") })
                     }
                 }
                 Tool.Volume -> {
@@ -554,16 +760,7 @@ private fun ActiveToolPanel(
                         }
                     }
                 }
-                Tool.Adjust -> {
-                    Slide("Brightness", c.brightness, -0.5f..0.5f, f2(c.brightness)) { v -> vm.update(id) { it.copy(brightness = v) } }
-                    Slide("Contrast", c.contrast, -0.5f..0.5f, f2(c.contrast)) { v -> vm.update(id) { it.copy(contrast = v) } }
-                    Slide("Saturation", c.saturation, -1f..1f, f2(c.saturation)) { v -> vm.update(id) { it.copy(saturation = v) } }
-                    Slide("Temperature", c.warmth, -1f..1f, f2(c.warmth)) { v -> vm.update(id) { it.copy(warmth = v) } }
-                    Slide("Hue shift", c.hue, -0.5f..0.5f, f2(c.hue)) { v -> vm.update(id) { it.copy(hue = v) } }
-                    OutlinedButton(onClick = {
-                        vm.update(id) { it.copy(brightness = 0f, contrast = 0f, saturation = 0f, warmth = 0f, hue = 0f) }
-                    }) { Text("Reset grade") }
-                }
+                Tool.Adjust -> ProColorGradePanel(vm, c)
                 Tool.Crop -> {
                     Slide("Left", c.cropL, 0f..0.4f, "${(c.cropL * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropL = v) } }
                     Slide("Right", c.cropR, 0f..0.4f, "${(c.cropR * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropR = v) } }
@@ -598,70 +795,6 @@ private fun ActiveToolPanel(
 }
 
 @Composable
-private fun CanvasAndExportPanel(vm: EditorViewModel) {
-    val caps = vm.capabilities
-    Text("Quick delivery presets", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        AssistChip(onClick = { vm.applyPreset(0) }, label = { Text("9:16 Reels") })
-        AssistChip(onClick = { vm.applyPreset(1) }, label = { Text("16:9 YouTube") })
-        AssistChip(onClick = { vm.applyPreset(2) }, label = { Text("4:5 Social") })
-        AssistChip(onClick = { vm.applyPreset(3) }, label = { Text("720p Compact") })
-    }
-
-    Text("Aspect ratio", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Aspect.values().forEach { a ->
-            FilterChip(selected = vm.aspect == a, onClick = { vm.aspect = a }, label = { Text(a.label) })
-        }
-    }
-
-    Text("Resolution (device-verified)", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        caps.supportedResolutions.forEach { q ->
-            val label = if (q >= 2160) "4K (2160p)" else "${q}p"
-            FilterChip(selected = vm.quality == q, onClick = { vm.quality = q }, label = { Text(label) })
-        }
-    }
-
-    Text("Frame rate (device-verified)", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FilterChip(selected = vm.fps == 0, onClick = { vm.fps = 0 }, label = { Text("Original") })
-        caps.supportedFps.forEach { f ->
-            FilterChip(selected = vm.fps == f, onClick = { vm.fps = f }, label = { Text("$f fps") })
-        }
-    }
-
-    Text("Video codec", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = vm.videoCodec == VideoCodec.H264, onClick = { vm.videoCodec = VideoCodec.H264 }, label = { Text("H.264 (MP4)") })
-        if (caps.supportsH265) {
-            FilterChip(selected = vm.videoCodec == VideoCodec.H265, onClick = { vm.videoCodec = VideoCodec.H265 }, label = { Text("H.265 (HEVC)") })
-        }
-    }
-    Text(
-        "Encoder: ${caps.primaryH264Encoder ?: "Default"} (${if (caps.hasHardwareH264) "Hardware" else "Software"}${if (caps.hasSoftwareFallback) " + SW fallback" else ""})",
-        style = MaterialTheme.typography.labelSmall,
-        color = StudioTextSecondary
-    )
-
-    Slide(
-        label = "Custom bitrate (0 = preset)",
-        value = vm.customBitrateMbps,
-        range = 0f..50f,
-        shown = if (vm.customBitrateMbps < 0.5f) "Auto preset" else String.format(Locale.US, "%.1f Mbps", vm.customBitrateMbps)
-    ) { vm.customBitrateMbps = it }
-
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Fill frame (crop) instead of black bars", Modifier.weight(1f))
-        Switch(checked = vm.fill, onCheckedChange = { vm.fill = it })
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Safe-zone guides (Reels / Shorts)", Modifier.weight(1f))
-        Switch(checked = vm.safeZone, onCheckedChange = { vm.safeZone = it })
-    }
-}
-
-@Composable
 private fun TransitionPanel(vm: EditorViewModel, c: Clip) {
     val activeMs = if (c.transitionMs > 0L) c.transitionMs else 500L
     Text("Transition into next clip", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
@@ -687,7 +820,12 @@ private fun KeyframePanel(vm: EditorViewModel, c: Clip, pos: Long, sel: Int, onS
     val secs = c.outputMs / 1000f
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = { vm.addKeyframe(frac); onSel(c.keyframes.size) }) { Text("+ Keyframe") }
+        AssistChip(onClick = { vm.copyClipKeyframes() }, enabled = c.keyframes.isNotEmpty(), label = { Text("Copy KFs") })
+        AssistChip(onClick = { vm.pasteClipKeyframes(); onSel(0) }, enabled = vm.copiedKeyframes.isNotEmpty(), label = { Text("Paste KFs") })
+        AssistChip(onClick = { vm.reverseKeyframes(); onSel(0) }, enabled = c.keyframes.size >= 2, label = { Text("Reverse") })
         OutlinedButton(onClick = { vm.clearKeyframes(); onSel(0) }, enabled = c.keyframes.isNotEmpty()) { Text("Clear") }
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("Pop in", "Slide in", "Spin in", "Slow zoom").forEachIndexed { i, n ->
             AssistChip(onClick = { vm.applyKfPreset(i); onSel(0) }, label = { Text(n) })
         }
@@ -714,7 +852,16 @@ private fun KeyframePanel(vm: EditorViewModel, c: Clip, pos: Long, sel: Int, onS
         Ease.values().forEach { e ->
             FilterChip(selected = k.ease == e, onClick = { vm.updateKeyframe(idx) { it.copy(ease = e) } }, label = { Text(e.label) })
         }
+        AssistChip(onClick = { vm.duplicateKeyframe(idx) }, label = { Text("Duplicate") })
         OutlinedButton(onClick = { vm.deleteKeyframe(idx); onSel(0) }) { Text("Delete") }
+    }
+    if (k.ease == Ease.Bezier) {
+        Spacer(Modifier.height(6.dp))
+        BezierCurvePreview(k.cx1, k.cy1, k.cx2, k.cy2)
+        Slide("Curve P1 X", k.cx1, 0f..1f, f2(k.cx1)) { v -> vm.updateKeyframe(idx) { it.copy(cx1 = v) } }
+        Slide("Curve P1 Y", k.cy1, -0.5f..1.5f, f2(k.cy1)) { v -> vm.updateKeyframe(idx) { it.copy(cy1 = v) } }
+        Slide("Curve P2 X", k.cx2, 0f..1f, f2(k.cx2)) { v -> vm.updateKeyframe(idx) { it.copy(cx2 = v) } }
+        Slide("Curve P2 Y", k.cy2, -0.5f..1.5f, f2(k.cy2)) { v -> vm.updateKeyframe(idx) { it.copy(cy2 = v) } }
     }
 }
 
@@ -766,76 +913,6 @@ private fun ExportStatusDialog(vm: EditorViewModel) {
             text = { Text(s.message) },
             confirmButton = { TextButton(onClick = { vm.dismissExport(); vm.startExport() }) { Text("Retry") } },
             dismissButton = { TextButton(onClick = { vm.dismissExport() }) { Text("Close") } }
-        )
-    }
-}
-
-@Composable
-private fun ProjectsDialog(vm: EditorViewModel, onDismiss: () -> Unit) {
-    var renameTarget by remember { mutableStateOf<ProjectInfo?>(null) }
-    var deleteTarget by remember { mutableStateOf<ProjectInfo?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Studio Projects") },
-        text = {
-            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
-                vm.projects.forEach { p ->
-                    val thumb by produceState<Bitmap?>(null, p.id, p.updated) {
-                        value = withContext(Dispatchers.IO) { vm.projectThumb(p.id) }
-                    }
-                    var menu by remember { mutableStateOf(false) }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { vm.openProject(p.id); onDismiss() }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.size(56.dp, 40.dp).clip(RoundedCornerShape(6.dp)).background(StudioSurfaceElevated)) {
-                            thumb?.let { Image(it.asImageBitmap(), contentDescription = p.name, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(p.name + if (p.id == vm.projectId) " • Active" else "", maxLines = 1, fontWeight = if (p.id == vm.projectId) FontWeight.Bold else FontWeight.Normal)
-                            Text("${p.clipCount} clips · ${fmt(p.durationMs)}", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                        }
-                        Box {
-                            IconButton(onClick = { menu = true }) {
-                                Icon(Icons.Rounded.MoreVert, contentDescription = "Project options")
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renameTarget = p })
-                                DropdownMenuItem(text = { Text("Duplicate") }, onClick = { menu = false; vm.duplicateProject(p.id) })
-                                DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; deleteTarget = p })
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { vm.newProject(); onDismiss() }) { Text("+ New Project") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
-    )
-
-    renameTarget?.let { p ->
-        var text by remember(p.id) { mutableStateOf(p.name) }
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("Rename Project") },
-            text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true) },
-            confirmButton = { TextButton(onClick = { vm.renameProject(p.id, text); renameTarget = null }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }
-        )
-    }
-    deleteTarget?.let { p ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("Delete Project?") },
-            text = { Text("“${p.name}” will be removed. Your original videos and photos remain untouched.") },
-            confirmButton = { TextButton(onClick = { vm.deleteProject(p.id); deleteTarget = null }) { Text("Delete", color = StudioDanger) } },
-            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } }
         )
     }
 }

@@ -105,9 +105,71 @@ object SrtCodec {
     }
 }
 
+enum class TitlePreset(val label: String) {
+    CinematicIntro("Cinematic"),
+    LowerThird("Lower Third"),
+    ViralHook("Viral Hook"),
+    NeonPulse("Neon Glow"),
+    KaraokeSub("Karaoke")
+}
+
+fun buildTitlePresetLayer(id: Long, preset: TitlePreset, defaultText: String = ""): TextLayer = when (preset) {
+    TitlePreset.CinematicIntro -> TextLayer(
+        id = id,
+        text = defaultText.ifBlank { "CHAPTER ONE" },
+        x = 0f, y = 0.05f, scale = 1.25f,
+        color = Color.WHITE, font = 2, bold = true,
+        letterSpacing = 0.18f, anim = TextAnim.Fade,
+        template = CaptionTemplate.MinimalCinema, shadowEnabled = true
+    )
+    TitlePreset.LowerThird -> TextLayer(
+        id = id,
+        text = defaultText.ifBlank { "HOST NAME\nCreative Director" },
+        x = -0.35f, y = -0.62f, scale = 0.92f,
+        color = Color.WHITE, font = 0, bold = true, alignment = 0,
+        background = true, backgroundColor = Color.argb(215, 16, 22, 38),
+        anim = TextAnim.SlideUp, template = CaptionTemplate.Boxed
+    )
+    TitlePreset.ViralHook -> TextLayer(
+        id = id,
+        text = defaultText.ifBlank { "WAIT FOR IT!" },
+        x = 0f, y = 0.25f, scale = 1.35f,
+        color = 0xFFFFD84D.toInt(), font = 3, bold = true,
+        outlineWidth = 4f, outlineColor = Color.BLACK,
+        anim = TextAnim.Bounce, shadowEnabled = true
+    )
+    TitlePreset.NeonPulse -> TextLayer(
+        id = id,
+        text = defaultText.ifBlank { "NIGHT VIBES" },
+        x = 0f, y = 0f, scale = 1.2f,
+        color = 0xFF00E5FF.toInt(), gradientEndColor = 0xFFFF4D9E.toInt(),
+        font = 1, bold = true, glowEnabled = true,
+        anim = TextAnim.Pop, template = CaptionTemplate.NeonOutline
+    )
+    TitlePreset.KaraokeSub -> {
+        val txt = defaultText.ifBlank { "Tap to edit live karaoke captions" }
+        TextLayer(
+            id = id,
+            text = txt,
+            x = 0f, y = -0.68f, scale = 1.0f,
+            color = Color.WHITE, font = 0, bold = true,
+            outlineWidth = 3f, outlineColor = Color.BLACK,
+            anim = TextAnim.Typewriter, template = CaptionTemplate.KaraokeHighlight,
+            words = SrtCodec.buildWordTimings(txt)
+        )
+    }
+}
+
 object CaptionTypefaceLoader {
-    fun load(ctx: Context, fontIndex: Int, bold: Boolean): Typeface {
-        val base = when (fontIndex) {
+    fun load(ctx: Context, fontIndex: Int, bold: Boolean, customFontPath: String? = null): Typeface {
+        val custom = if (!customFontPath.isNullOrBlank()) {
+            val f = java.io.File(customFontPath)
+            if (f.exists() && f.length() > 128L) {
+                runCatching { Typeface.createFromFile(f) }.getOrNull()
+            } else null
+        } else null
+
+        val base = custom ?: when (fontIndex) {
             0 -> runCatching { ResourcesCompat.getFont(ctx, R.font.plus_jakarta_sans) }.getOrNull()
             1 -> runCatching { ResourcesCompat.getFont(ctx, R.font.space_grotesk) }.getOrNull()
             2 -> runCatching { ResourcesCompat.getFont(ctx, R.font.playfair_display) }.getOrNull()
@@ -121,8 +183,9 @@ object CaptionTypefaceLoader {
 
 /**
  * Renders rich styled text & animated word-by-word captions into crisp bitmaps for Media3
- * OverlayEffect (supporting custom bundled TTF fonts, letter/line spacing, alignment, gradient fills,
- * outline stroke, drop shadow, rounded pill backgrounds, rotation, and karaoke highlighting).
+ * OverlayEffect (supporting bundled & custom imported TTF/OTF fonts, letter/line spacing,
+ * alignment, gradient fills, glow, outline stroke, drop shadow, rounded pill backgrounds,
+ * rotation, and karaoke highlighting).
  */
 object CaptionBitmapFactory {
     fun render(
@@ -130,20 +193,21 @@ object CaptionBitmapFactory {
         layer: TextLayer,
         activeWordIndex: Int = -1
     ): Bitmap {
-        val typeface = CaptionTypefaceLoader.load(ctx, layer.font, layer.bold)
+        val typeface = CaptionTypefaceLoader.load(ctx, layer.font, layer.bold, layer.customFontPath)
         val textSizePx = 76f
-        val padH = 32f
-        val padV = 20f
+        val padH = 34f
+        val padV = 22f
 
+        val isGlowing = layer.glowEnabled || layer.template == CaptionTemplate.NeonOutline
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = textSizePx
             this.typeface = typeface
             color = layer.color
             letterSpacing = layer.letterSpacing.coerceIn(-0.08f, 0.5f)
             textAlign = Paint.Align.LEFT
-            if (layer.shadowEnabled || layer.template == CaptionTemplate.NeonOutline) {
-                val shadowCol = if (layer.template == CaptionTemplate.NeonOutline) layer.color else Color.argb(185, 0, 0, 0)
-                setShadowLayer(if (layer.template == CaptionTemplate.NeonOutline) 16f else 8f, 0f, 4f, shadowCol)
+            if (layer.shadowEnabled || isGlowing) {
+                val shadowCol = if (isGlowing) layer.color else Color.argb(185, 0, 0, 0)
+                setShadowLayer(if (isGlowing) 22f else 8f, 0f, if (isGlowing) 0f else 4f, shadowCol)
             }
         }
         val strokeWidthPx = when {
@@ -166,8 +230,8 @@ object CaptionBitmapFactory {
         val lineHeight = (fm.descent - fm.ascent) * layer.lineSpacing.coerceIn(0.85f, 2.2f)
         val maxWidth = lines.maxOf { fillPaint.measureText(it) }.coerceAtLeast(16f)
 
-        val bmpW = ceil(maxWidth + padH * 2 + strokeWidthPx * 2 + 24f).toInt().coerceIn(32, 2048)
-        val bmpH = ceil(lineHeight * lines.size + padV * 2 + strokeWidthPx * 2 + 24f).toInt().coerceIn(32, 1024)
+        val bmpW = ceil(maxWidth + padH * 2 + strokeWidthPx * 2 + 28f).toInt().coerceIn(32, 2048)
+        val bmpH = ceil(lineHeight * lines.size + padV * 2 + strokeWidthPx * 2 + 28f).toInt().coerceIn(32, 1024)
         val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
 
@@ -195,7 +259,7 @@ object CaptionBitmapFactory {
         if (useKaraoke) {
             val totalW = fillPaint.measureText(displayText)
             var cursorX = (bmpW - totalW) / 2f
-            val baselineY = padV + 12f - fm.ascent
+            val baselineY = padV + 14f - fm.ascent
             val spaceW = fillPaint.measureText(" ")
             words.forEachIndexed { idx, tw ->
                 val isCurrent = idx == activeWordIndex
@@ -218,7 +282,7 @@ object CaptionBitmapFactory {
                 }
             }
         } else {
-            val contentLeft = padH + strokeWidthPx + 12f
+            val contentLeft = padH + strokeWidthPx + 14f
             val contentRight = bmpW - contentLeft
             lines.forEachIndexed { idx, line ->
                 val lw = fillPaint.measureText(line)
@@ -227,7 +291,7 @@ object CaptionBitmapFactory {
                     2 -> (contentRight - lw).coerceAtLeast(contentLeft)
                     else -> (bmpW - lw) / 2f
                 }
-                val y = padV + 12f - fm.ascent + idx * lineHeight
+                val y = padV + 14f - fm.ascent + idx * lineHeight
                 if (strokeWidthPx > 0.5f) canvas.drawText(line, x, y, strokePaint)
                 canvas.drawText(line, x, y, fillPaint)
             }
@@ -237,14 +301,14 @@ object CaptionBitmapFactory {
 }
 
 /**
- * Media3 BitmapOverlay that animates visibility, entry motion, rotation, and word-by-word karaoke
- * highlighting cleanly across timestamps during export and live preview.
+ * Media3 BitmapOverlay that animates visibility, entry motion (including Bounce), text keyframes,
+ * rotation, and word-by-word karaoke highlighting cleanly across timestamps during export and live preview.
  */
 fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport: Boolean): TextureOverlay {
     val totalUs = (clip.outputMs * 1000L).coerceAtLeast(1L)
     val startUs = (layer.startFrac * totalUs).toLong()
     val endUs = (layer.endFrac * totalUs).toLong()
-    val animUs = 380_000L
+    val animUs = 420_000L
     val words = if (layer.words.isNotEmpty()) layer.words else SrtCodec.buildWordTimings(layer.text)
     val isWordAnimated = forExport && words.size > 1 &&
         (layer.template == CaptionTemplate.KaraokeHighlight || layer.anim == TextAnim.Typewriter)
@@ -282,20 +346,40 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
             val visible = rel in startUs..endUs
             var alpha = if (visible) 1f else 0f
             var scale = layer.scale * 0.45f
+            var x = layer.x
             var y = layer.y
+            var rot = layer.rotation
             if (visible) {
+                val span = (endUs - startUs).coerceAtLeast(1L)
+                val localFrac = ((rel - startUs).toFloat() / span).coerceIn(0f, 1f)
+                if (layer.keyframes.isNotEmpty()) {
+                    val kf = interpKeyframes(layer.keyframes, localFrac)
+                    x = (x + kf.x).coerceIn(-1.2f, 1.2f)
+                    y = (y + kf.y).coerceIn(-1.2f, 1.2f)
+                    scale *= kf.scale.coerceIn(0.1f, 3f)
+                    rot += kf.rotation
+                    alpha *= kf.opacity.coerceIn(0f, 1f)
+                }
                 val a = ((rel - startUs).toFloat() / animUs).coerceIn(0f, 1f)
                 when (layer.anim) {
-                    TextAnim.Fade -> alpha = a
+                    TextAnim.Fade -> alpha *= a
                     TextAnim.Pop -> scale *= (0.55f + 0.45f * a)
-                    TextAnim.SlideUp -> y = layer.y - 0.22f * (1f - a)
+                    TextAnim.Bounce -> {
+                        val bounceScale = when {
+                            a < 0.6f -> 0.35f + (a / 0.6f) * 0.85f
+                            a < 0.82f -> 1.20f - ((a - 0.6f) / 0.22f) * 0.28f
+                            else -> 0.92f + ((a - 0.82f) / 0.18f) * 0.08f
+                        }
+                        scale *= bounceScale
+                    }
+                    TextAnim.SlideUp -> y -= 0.22f * (1f - a)
                     TextAnim.Typewriter, TextAnim.None -> {}
                 }
             }
             return OverlaySettings.Builder()
-                .setBackgroundFrameAnchor(layer.x, y)
+                .setBackgroundFrameAnchor(x, y)
                 .setScale(scale, scale)
-                .setRotationDegrees(layer.rotation)
+                .setRotationDegrees(rot)
                 .setAlphaScale(alpha)
                 .build()
         }

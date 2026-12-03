@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri
@@ -60,6 +61,8 @@ class EditorViewModel @JvmOverloads constructor(
     private val prefs = ctx.getSharedPreferences("project", Context.MODE_PRIVATE)
     private val projectsDir = File(ctx.filesDir, "projects").apply { mkdirs() }
     private val lutsDir = File(ctx.filesDir, "luts").apply { mkdirs() }
+    private val fontsDir = File(ctx.filesDir, "fonts").apply { mkdirs() }
+    private val reversedDir = File(ctx.filesDir, "reversed").apply { mkdirs() }
 
     // ---------- device capabilities ----------
     val capabilities: DeviceExportCapabilities = DeviceCapabilitiesProbe.probe()
@@ -77,12 +80,31 @@ class EditorViewModel @JvmOverloads constructor(
     var aspect by mutableStateOf(Aspect.Original)
     var quality by mutableStateOf(if (1080 in capabilities.supportedResolutions) 1080 else 720)
     var fill by mutableStateOf(false)
+    var canvasBackground by mutableStateOf(CanvasBackground())
     var fps by mutableStateOf(0)            // 0 = keep original, else target fps from capabilities
     var bitrateLevel by mutableStateOf(0)   // 0 auto, 1 balanced, 2 high, 3 max
     var customBitrateMbps by mutableStateOf(0f) // >0 overrides preset
+    var audioBitrateKbps by mutableIntStateOf(192)
     var videoCodec by mutableStateOf(VideoCodec.H264)
     var safeZone by mutableStateOf(false)
     var magneticSnap by mutableStateOf(true)
+    var rippleEditEnabled by mutableStateOf(false)
+    var bypassGrading by mutableStateOf(false)
+    var previewQualityDraft by mutableStateOf(false)
+    var trackLockedMain by mutableStateOf(false)
+    var trackLockedPip by mutableStateOf(false)
+    var trackLockedAudio by mutableStateOf(false)
+    var markers by mutableStateOf(listOf<TimelineMarker>()); internal set
+    var multiSelectedIds by mutableStateOf(setOf<Long>())
+    var copiedAttributes by mutableStateOf<ClipAttributes?>(null); private set
+    var copiedKeyframes by mutableStateOf<List<Keyframe>>(emptyList()); private set
+    var customPresets by mutableStateOf<List<CustomGradePreset>>(emptyList()); private set
+    var missingMediaRefs by mutableStateOf<List<MissingMediaRef>>(emptyList()); private set
+    var mediaLibrary by mutableStateOf<List<MediaLibraryEntry>>(emptyList()); private set
+    var exportHistory by mutableStateOf<List<ExportHistoryEntry>>(emptyList()); private set
+    private val pendingMissingClipsJson = mutableMapOf<Long, JSONObject>()
+    private val pendingMissingPipsJson = mutableMapOf<Long, JSONObject>()
+    private val pendingMissingAudioJson = mutableMapOf<Long, JSONObject>()
     var audioTracks by mutableStateOf(listOf<AudioTrack>()); private set
     var recording by mutableStateOf(false); private set
     val waves = mutableStateMapOf<String, FloatArray>()
@@ -95,20 +117,28 @@ class EditorViewModel @JvmOverloads constructor(
     var previewAll by mutableStateOf(false); private set
     val thumbs = mutableStateMapOf<Long, Bitmap>()
     val pipThumbs = mutableStateMapOf<Long, Bitmap>()
+    val clipFilmstrips = mutableStateMapOf<Long, List<Bitmap>>()
+    private val filmstripLoading = mutableSetOf<Long>()
 
-    // ---------- smart analysis & AI state ----------
+    // ---------- smart analysis, beat sync & reverse state ----------
     var detectedSilences by mutableStateOf<List<SilenceSegment>>(emptyList()); private set
     var detectedHighlights by mutableStateOf<List<HighlightMoment>>(emptyList()); private set
     var detectedSceneCuts by mutableStateOf<List<Long>>(emptyList()); private set
+    var lastBeatResult by mutableStateOf<BeatAnalysisResult?>(null); private set
+    var speechLanguageTag by mutableStateOf("en-US")
+    var reversingClip by mutableStateOf(false); private set
+    var reverseProgress by mutableStateOf(0f); private set
     var aiBusy by mutableStateOf(false); private set
     var aiResponse by mutableStateOf<AiAssistantResponse?>(null); private set
 
     val player: ExoPlayer = ExoPlayer.Builder(ctx).build()
     val pipPlayer: ExoPlayer = ExoPlayer.Builder(ctx).build()
+    val audioPreviewPlayer: ExoPlayer = ExoPlayer.Builder(ctx).build()
 
     private var nextId = 1L
     private var previewKey: Triple<Long, Long, Long>? = null
     private var pipPreviewKey: Triple<Long, Long, Long>? = null
+    private var audioPreviewKey: Triple<Long, Long, Long>? = null
     private var previewImageId = -1L
     private var pendingSeek = -1L
     private var playlist: List<Clip> = emptyList()
@@ -127,7 +157,15 @@ class EditorViewModel @JvmOverloads constructor(
     private var lastRecord = 0L
 
     private fun currentSnapshot(): ProjectSnapshot =
-        ProjectSnapshot(clips, pipClips, audioTracks, aspect, fill)
+        ProjectSnapshot(
+            clips = clips,
+            pipClips = pipClips,
+            audioTracks = audioTracks,
+            markers = markers,
+            aspect = aspect,
+            fill = fill,
+            canvasBackground = canvasBackground
+        )
 
     private fun record(force: Boolean = false) {
         leavePlayAll()
@@ -146,8 +184,10 @@ class EditorViewModel @JvmOverloads constructor(
         clips = s.clips
         pipClips = s.pipClips
         audioTracks = s.audioTracks
+        markers = s.markers
         aspect = s.aspect
         fill = s.fill
+        canvasBackground = s.canvasBackground
         fixSelection()
     }
 
@@ -155,6 +195,7 @@ class EditorViewModel @JvmOverloads constructor(
         leavePlayAll()
         if (clips.none { it.id == selectedId }) selectedId = clips.firstOrNull()?.id
         if (pipClips.none { it.id == selectedPipId }) selectedPipId = pipClips.firstOrNull()?.id
+        multiSelectedIds = multiSelectedIds.filterTo(mutableSetOf()) { id -> clips.any { it.id == id } }
         if (clips.isEmpty()) {
             previewKey = null; previewImageId = -1L; previewBitmap = null; player.clearMediaItems()
         }
@@ -183,18 +224,29 @@ class EditorViewModel @JvmOverloads constructor(
             }
         })
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val (loadedLib, loadedExportHistory, loadedPresets) = withContext(Dispatchers.IO) {
                 ctx.cacheDir.listFiles { f ->
                     f.name.startsWith("export_") || f.name.startsWith("silence_")
                 }?.forEach { it.delete() }
                 migrateOldProject()
+                Triple(
+                    MediaLibraryStore.load(projectsDir),
+                    ExportHistoryStore.load(projectsDir),
+                    CustomPresetStore.load(projectsDir)
+                )
             }
+            mediaLibrary = loadedLib
+            exportHistory = loadedExportHistory
+            customPresets = loadedPresets
             refreshProjects()
             val last = prefs.getString("current", null)
             val target = projects.firstOrNull { it.id == last }?.id ?: projects.firstOrNull()?.id
             if (target == null || !loadInto(target)) { startEmpty("My project"); saveNow() }
             snapshotFlow {
-                listOf<Any?>(clips, pipClips, audioTracks, aspect, quality, fill, fps, bitrateLevel, customBitrateMbps, videoCodec, projectName)
+                listOf<Any?>(
+                    clips, pipClips, audioTracks, markers, aspect, quality, fill,
+                    canvasBackground, fps, bitrateLevel, customBitrateMbps, audioBitrateKbps, videoCodec, projectName
+                )
             }.debounce(600).collect { saveNow() }
         }
     }
@@ -205,7 +257,7 @@ class EditorViewModel @JvmOverloads constructor(
         if (!hasProjects) {
             runCatching {
                 val o = JSONObject(old).put("name", "My project").put("updated", System.currentTimeMillis())
-                File(projectsDir, "1.json").writeText(o.toString())
+                writeTextAtomic(File(projectsDir, "1.json"), o.toString())
             }
         }
         prefs.edit().remove("project").apply()
@@ -214,13 +266,19 @@ class EditorViewModel @JvmOverloads constructor(
     // ---------- projects ----------
     fun serializeProjectJson(): String {
         val o = JSONObject()
+        o.put("schemaVersion", PROJECT_SCHEMA_VERSION)
         o.put("name", projectName); o.put("updated", System.currentTimeMillis())
         o.put("clips", JSONArray().apply { clips.forEach { put(it.toJson()) } })
         o.put("pips", JSONArray().apply { pipClips.forEach { put(it.toJson()) } })
         o.put("audio", JSONArray().apply { audioTracks.forEach { put(it.toJson()) } })
+        o.put("markers", JSONArray().apply { markers.forEach { put(it.toJson()) } })
         o.put("aspect", aspect.name); o.put("quality", quality); o.put("fill", fill)
+        o.put("bgMode", canvasBackground.mode.name)
+        o.put("bgCol1", canvasBackground.primaryColor)
+        o.put("bgCol2", canvasBackground.secondaryColor)
         o.put("fps", fps); o.put("bitrate", bitrateLevel)
         o.put("customMbps", customBitrateMbps.toDouble())
+        o.put("audioKbps", audioBitrateKbps)
         o.put("codec", videoCodec.name)
         return o.toString()
     }
@@ -231,7 +289,10 @@ class EditorViewModel @JvmOverloads constructor(
         val json = serializeProjectJson()
         val thumb = clips.firstOrNull()?.let { thumbs[it.id] }
         withContext(Dispatchers.IO) {
-            File(projectsDir, "$id.json").writeText(json)
+            val recoveryFile = File(projectsDir, "$id.autosave.tmp")
+            writeTextAtomic(recoveryFile, json)
+            writeTextAtomic(File(projectsDir, "$id.json"), json)
+            recoveryFile.delete()
             val jpg = File(projectsDir, "$id.jpg")
             if (thumb != null) runCatching { jpg.outputStream().use { thumb.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
             else jpg.delete()
@@ -265,8 +326,12 @@ class EditorViewModel @JvmOverloads constructor(
         val pips: List<PipClip>,
         val thumbs: Map<Long, Bitmap>,
         val pipThumbs: Map<Long, Bitmap>,
-        val dropped: Int,
-        val audio: List<AudioTrack>
+        val missing: List<MissingMediaRef>,
+        val missingClipsJson: Map<Long, JSONObject>,
+        val missingPipsJson: Map<Long, JSONObject>,
+        val missingAudioJson: Map<Long, JSONObject>,
+        val audio: List<AudioTrack>,
+        val markers: List<TimelineMarker>
     )
 
     private fun canOpen(uri: Uri): Boolean = try {
@@ -281,12 +346,20 @@ class EditorViewModel @JvmOverloads constructor(
         val arr = o.getJSONArray("clips")
         val list = mutableListOf<Clip>()
         val th = mutableMapOf<Long, Bitmap>()
-        var dropped = 0
+        val missing = mutableListOf<MissingMediaRef>()
+        val mClips = mutableMapOf<Long, JSONObject>()
+        val mPips = mutableMapOf<Long, JSONObject>()
+        val mAudio = mutableMapOf<Long, JSONObject>()
+
         for (i in 0 until arr.length()) {
-            val c = clipFromJson(arr.getJSONObject(i))
+            val cJson = arr.getJSONObject(i)
+            val c = clipFromJson(cJson)
             if (c.isImage) {
                 val b = decodeBitmap(c.uri, 320)
-                if (b != null) { list += c; th[c.id] = b } else dropped++
+                if (b != null) { list += c; th[c.id] = b } else {
+                    missing += MissingMediaRef("Clip", c.id, c.uri.lastPathSegment ?: "Photo ${i + 1}", c.uri.toString())
+                    mClips[c.id] = cJson
+                }
             } else {
                 val r = MediaMetadataRetriever()
                 try {
@@ -294,7 +367,8 @@ class EditorViewModel @JvmOverloads constructor(
                     r.getScaledFrameAtTime(c.startMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 240, 240)?.let { th[c.id] = it }
                     list += c
                 } catch (_: Exception) {
-                    dropped++
+                    missing += MissingMediaRef("Clip", c.id, c.uri.lastPathSegment ?: "Clip ${i + 1}", c.uri.toString())
+                    mClips[c.id] = cJson
                 } finally { runCatching { r.release() } }
             }
         }
@@ -303,10 +377,14 @@ class EditorViewModel @JvmOverloads constructor(
         val pArr = o.optJSONArray("pips")
         if (pArr != null) {
             for (i in 0 until pArr.length()) {
-                val p = pipFromJson(pArr.getJSONObject(i))
+                val pJson = pArr.getJSONObject(i)
+                val p = pipFromJson(pJson)
                 if (p.isImage) {
                     val b = decodeBitmap(p.uri, 320)
-                    if (b != null) { pips += p; pTh[p.id] = b } else dropped++
+                    if (b != null) { pips += p; pTh[p.id] = b } else {
+                        missing += MissingMediaRef("PiP", p.id, p.label, p.uri.toString())
+                        mPips[p.id] = pJson
+                    }
                 } else {
                     val r = MediaMetadataRetriever()
                     try {
@@ -314,7 +392,8 @@ class EditorViewModel @JvmOverloads constructor(
                         r.getScaledFrameAtTime(p.startMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 240, 240)?.let { pTh[p.id] = it }
                         pips += p
                     } catch (_: Exception) {
-                        dropped++
+                        missing += MissingMediaRef("PiP", p.id, p.label, p.uri.toString())
+                        mPips[p.id] = pJson
                     } finally { runCatching { r.release() } }
                 }
             }
@@ -323,8 +402,12 @@ class EditorViewModel @JvmOverloads constructor(
         val aArr = o.optJSONArray("audio")
         if (aArr != null) {
             for (i in 0 until aArr.length()) {
-                val t = audioFromJson(aArr.getJSONObject(i))
-                if (canOpen(t.uri)) tracks += t else dropped++
+                val aJson = aArr.getJSONObject(i)
+                val t = audioFromJson(aJson)
+                if (canOpen(t.uri)) tracks += t else {
+                    missing += MissingMediaRef("Audio", t.id, t.name, t.uri.toString())
+                    mAudio[t.id] = aJson
+                }
             }
         } else {
             val ms = o.optString("music", "")
@@ -333,14 +416,21 @@ class EditorViewModel @JvmOverloads constructor(
                 if (canOpen(u)) tracks += AudioTrack(900_000L, u, displayName(u), o.optDouble("musicVolume", 1.0).toFloat(), loop = true)
             }
         }
-        Loaded(o, list, pips, th, pTh, dropped, tracks)
+        val loadedMarkers = mutableListOf<TimelineMarker>()
+        val mArr = o.optJSONArray("markers")
+        if (mArr != null) {
+            for (i in 0 until mArr.length()) loadedMarkers += markerFromJson(mArr.getJSONObject(i))
+        }
+        Loaded(o, list, pips, th, pTh, missing, mClips, mPips, mAudio, tracks, loadedMarkers.sortedBy { it.timeMs })
     }.getOrNull()
 
     private fun resetPlayback() {
         previewAll = false
-        previewKey = null; pipPreviewKey = null; previewImageId = -1L; previewBitmap = null; pendingSeek = -1L
+        previewKey = null; pipPreviewKey = null; audioPreviewKey = null
+        previewImageId = -1L; previewBitmap = null; pendingSeek = -1L
         player.pause(); player.clearMediaItems()
         pipPlayer.pause(); pipPlayer.clearMediaItems()
+        audioPreviewPlayer.pause(); audioPreviewPlayer.clearMediaItems()
     }
 
     private fun applyLoaded(id: String, l: Loaded) {
@@ -349,13 +439,21 @@ class EditorViewModel @JvmOverloads constructor(
         projectName = l.o.optString("name", "My project")
         thumbs.clear(); thumbs.putAll(l.thumbs)
         pipThumbs.clear(); pipThumbs.putAll(l.pipThumbs)
+        clipFilmstrips.clear(); filmstripLoading.clear()
         undoStack.clear(); redoStack.clear(); undoCount = 0; redoCount = 0
+        multiSelectedIds = emptySet()
+        pendingMissingClipsJson.clear(); pendingMissingClipsJson.putAll(l.missingClipsJson)
+        pendingMissingPipsJson.clear(); pendingMissingPipsJson.putAll(l.missingPipsJson)
+        pendingMissingAudioJson.clear(); pendingMissingAudioJson.putAll(l.missingAudioJson)
+        missingMediaRefs = l.missing
         clips = l.clips
         pipClips = l.pips
+        markers = l.markers
         nextId = maxOf(
             clips.maxOfOrNull { c -> maxOf(c.id, c.layers.maxOfOrNull { it.id } ?: 0L) } ?: 0L,
             pipClips.maxOfOrNull { it.id } ?: 0L,
-            l.audio.maxOfOrNull { it.id } ?: 0L
+            l.audio.maxOfOrNull { it.id } ?: 0L,
+            markers.maxOfOrNull { it.id } ?: 0L
         ) + 1
         selectedId = clips.firstOrNull()?.id
         selectedPipId = pipClips.firstOrNull()?.id
@@ -365,20 +463,31 @@ class EditorViewModel @JvmOverloads constructor(
         val savedQ = l.o.optInt("quality", 720)
         quality = if (savedQ in capabilities.supportedResolutions) savedQ else capabilities.supportedResolutions.last()
         fill = l.o.optBoolean("fill", false)
+        val bgMode = runCatching { CanvasBackgroundMode.valueOf(l.o.optString("bgMode", "Black")) }.getOrDefault(CanvasBackgroundMode.Black)
+        canvasBackground = CanvasBackground(
+            mode = bgMode,
+            primaryColor = l.o.optInt("bgCol1", 0xFF000000.toInt()),
+            secondaryColor = l.o.optInt("bgCol2", 0xFF1A2342.toInt())
+        )
         val savedFps = l.o.optInt("fps", 0)
         fps = if (savedFps == 0 || savedFps in capabilities.supportedFps) savedFps else 0
         bitrateLevel = l.o.optInt("bitrate", 0)
         customBitrateMbps = l.o.optDouble("customMbps", 0.0).toFloat()
+        audioBitrateKbps = l.o.optInt("audioKbps", 192).coerceIn(128, 320)
         val savedCodec = runCatching { VideoCodec.valueOf(l.o.optString("codec", "H264")) }.getOrDefault(VideoCodec.H264)
         videoCodec = if (savedCodec == VideoCodec.H265 && !capabilities.supportsH265) VideoCodec.H264 else savedCodec
         prefs.edit().putString("current", id).apply()
-        if (l.dropped > 0) toast("${l.dropped} media item(s) removed: file no longer available")
+        if (l.missing.isNotEmpty()) toast("${l.missing.size} missing media file(s) need relinking")
     }
 
     private suspend fun loadInto(id: String): Boolean {
-        val raw = withContext(Dispatchers.IO) { runCatching { File(projectsDir, "$id.json").readText() }.getOrNull() } ?: return false
+        val mainFile = File(projectsDir, "$id.json")
+        val crashDraft = File(projectsDir, "$id.autosave.tmp")
+        val targetFile = if (crashDraft.exists() && crashDraft.lastModified() > mainFile.lastModified()) crashDraft else mainFile
+        val raw = withContext(Dispatchers.IO) { runCatching { targetFile.readText() }.getOrNull() } ?: return false
         val l = withContext(Dispatchers.IO) { loadFromJson(raw) } ?: return false
         applyLoaded(id, l)
+        if (targetFile == crashDraft) toast("Recovered unsaved session draft")
         return true
     }
 
@@ -386,11 +495,15 @@ class EditorViewModel @JvmOverloads constructor(
         resetPlayback()
         projectId = System.currentTimeMillis().toString()
         projectName = name
-        thumbs.clear(); pipThumbs.clear()
+        thumbs.clear(); pipThumbs.clear(); clipFilmstrips.clear(); filmstripLoading.clear()
         undoStack.clear(); redoStack.clear(); undoCount = 0; redoCount = 0
-        clips = emptyList(); pipClips = emptyList()
+        multiSelectedIds = emptySet()
+        pendingMissingClipsJson.clear(); pendingMissingPipsJson.clear(); pendingMissingAudioJson.clear()
+        missingMediaRefs = emptyList()
+        clips = emptyList(); pipClips = emptyList(); markers = emptyList()
+        canvasBackground = CanvasBackground()
         selectedId = null; selectedPipId = null; selectedLayerId = null; audioTracks = emptyList()
-        detectedSilences = emptyList(); detectedHighlights = emptyList(); detectedSceneCuts = emptyList(); aiResponse = null
+        detectedSilences = emptyList(); detectedHighlights = emptyList(); detectedSceneCuts = emptyList(); lastBeatResult = null; aiResponse = null
         prefs.edit().putString("current", projectId).apply()
     }
 
@@ -400,6 +513,124 @@ class EditorViewModel @JvmOverloads constructor(
             startEmpty("Project ${projects.size + 1}")
             saveNow()
         }
+    }
+
+    fun applyProjectTemplate(template: ProjectTemplate) {
+        viewModelScope.launch {
+            saveNow()
+            startEmpty(template.title.substringBefore(' '))
+            aspect = template.aspect
+            fps = if (template.targetFps == 0 || template.targetFps in capabilities.supportedFps) template.targetFps else 0
+            fill = template.fill
+            canvasBackground = template.canvasBackground
+            saveNow()
+            toast("Started template: ${template.title}")
+        }
+    }
+
+    fun exportProjectBackup(uri: Uri) {
+        val backupText = ProjectBackupCodec.exportBackupJson(serializeProjectJson())
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(backupText.toByteArray()) }
+                    true
+                }.getOrDefault(false)
+            }
+            toast(if (ok) "Project backup exported (.vproj)" else "Failed to write backup")
+        }
+    }
+
+    fun importProjectBackup(uri: Uri) {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val raw = runCatching {
+                    ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull() ?: return@withContext null
+                val innerJson = ProjectBackupCodec.importBackupJson(raw) ?: return@withContext null
+                loadFromJson(innerJson)
+            }
+            if (loaded == null) {
+                toast("Invalid project backup file")
+                return@launch
+            }
+            saveNow()
+            val newId = System.currentTimeMillis().toString()
+            applyLoaded(newId, loaded)
+            saveNow()
+            toast("Imported project backup")
+        }
+    }
+
+    fun relinkMedia(kind: String, itemId: Long, newUri: Uri) {
+        viewModelScope.launch {
+            when (kind) {
+                "Clip" -> {
+                    val origJson = pendingMissingClipsJson[itemId]
+                    val loaded = withContext(Dispatchers.IO) { load(newUri) }
+                    if (loaded == null) { toast("Could not read replacement file"); return@launch }
+                    val (fresh, bmp) = loaded
+                    val restored = if (origJson != null) {
+                        val base = clipFromJson(origJson)
+                        val clampedEnd = minOf(base.endMs, fresh.durationMs).coerceAtLeast(100L)
+                        base.copy(
+                            uri = newUri,
+                            durationMs = fresh.durationMs,
+                            width = fresh.width,
+                            height = fresh.height,
+                            isImage = fresh.isImage,
+                            startMs = minOf(base.startMs, clampedEnd - 100L).coerceAtLeast(0L),
+                            endMs = clampedEnd
+                        )
+                    } else fresh
+                    clips = clips + restored
+                    if (bmp != null) thumbs[restored.id] = bmp
+                    selectedId = restored.id
+                    pendingMissingClipsJson.remove(itemId)
+                }
+                "PiP" -> {
+                    val origJson = pendingMissingPipsJson[itemId]
+                    val loaded = withContext(Dispatchers.IO) { load(newUri) }
+                    if (loaded == null) { toast("Could not read PiP replacement"); return@launch }
+                    val (fresh, bmp) = loaded
+                    val restored = if (origJson != null) {
+                        val base = pipFromJson(origJson)
+                        val clampedEnd = minOf(base.endMs, fresh.durationMs).coerceAtLeast(100L)
+                        base.copy(
+                            uri = newUri,
+                            durationMs = fresh.durationMs,
+                            width = fresh.width,
+                            height = fresh.height,
+                            isImage = fresh.isImage,
+                            startMs = minOf(base.startMs, clampedEnd - 100L).coerceAtLeast(0L),
+                            endMs = clampedEnd
+                        )
+                    } else PipClip(itemId, newUri, displayName(newUri), fresh.durationMs, fresh.width, fresh.height)
+                    pipClips = pipClips + restored
+                    if (bmp != null) pipThumbs[restored.id] = bmp
+                    selectedPipId = restored.id
+                    pendingMissingPipsJson.remove(itemId)
+                }
+                "Audio" -> {
+                    val origJson = pendingMissingAudioJson[itemId]
+                    if (origJson != null) {
+                        val restored = audioFromJson(origJson).copy(uri = newUri)
+                        audioTracks = audioTracks + restored
+                        ensureWaveform(newUri)
+                        pendingMissingAudioJson.remove(itemId)
+                    }
+                }
+            }
+            missingMediaRefs = missingMediaRefs.filterNot { it.kind == kind && it.itemId == itemId }
+            toast("Media relinked")
+        }
+    }
+
+    fun dismissMissingMedia(itemId: Long) {
+        pendingMissingClipsJson.remove(itemId)
+        pendingMissingPipsJson.remove(itemId)
+        pendingMissingAudioJson.remove(itemId)
+        missingMediaRefs = missingMediaRefs.filterNot { it.itemId == itemId }
     }
 
     fun openProject(id: String) {
@@ -417,7 +648,7 @@ class EditorViewModel @JvmOverloads constructor(
             withContext(Dispatchers.IO) {
                 runCatching {
                     val f = File(projectsDir, "$id.json")
-                    f.writeText(JSONObject(f.readText()).put("name", clean).toString())
+                    writeTextAtomic(f, JSONObject(f.readText()).put("name", clean).toString())
                 }
             }
             refreshProjects()
@@ -432,7 +663,7 @@ class EditorViewModel @JvmOverloads constructor(
                     val newId = System.currentTimeMillis().toString()
                     val o = JSONObject(File(projectsDir, "$id.json").readText())
                     o.put("name", o.optString("name", "Project") + " copy").put("updated", System.currentTimeMillis())
-                    File(projectsDir, "$newId.json").writeText(o.toString())
+                    writeTextAtomic(File(projectsDir, "$newId.json"), o.toString())
                     val jpg = File(projectsDir, "$id.jpg")
                     if (jpg.exists()) jpg.copyTo(File(projectsDir, "$newId.jpg"), overwrite = true)
                 }
@@ -446,7 +677,9 @@ class EditorViewModel @JvmOverloads constructor(
         if (wasCurrent) projectId = ""
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                File(projectsDir, "$id.json").delete(); File(projectsDir, "$id.jpg").delete()
+                File(projectsDir, "$id.json").delete()
+                File(projectsDir, "$id.autosave.tmp").delete()
+                File(projectsDir, "$id.jpg").delete()
             }
             refreshProjects()
             if (wasCurrent) {
@@ -467,7 +700,42 @@ class EditorViewModel @JvmOverloads constructor(
         null
     }
 
+    fun registerMediaLibraryEntry(
+        uri: Uri,
+        label: String,
+        type: MediaItemType,
+        durationMs: Long,
+        w: Int,
+        h: Int
+    ) {
+        val uStr = uri.toString()
+        val existingFav = mediaLibrary.firstOrNull { it.uriString == uStr }?.isFavorite ?: false
+        val entry = MediaLibraryEntry(
+            uriString = uStr,
+            label = label,
+            type = type,
+            durationMs = durationMs,
+            width = w,
+            height = h,
+            addedAtMs = System.currentTimeMillis(),
+            isFavorite = existingFav
+        )
+        mediaLibrary = (listOf(entry) + mediaLibrary.filterNot { it.uriString == uStr }).take(120)
+        MediaLibraryStore.save(projectsDir, mediaLibrary)
+    }
+
+    fun toggleMediaFavorite(uriString: String) {
+        mediaLibrary = mediaLibrary.map { if (it.uriString == uriString) it.copy(isFavorite = !it.isFavorite) else it }
+        MediaLibraryStore.save(projectsDir, mediaLibrary)
+    }
+
+    fun removeMediaLibraryEntry(uriString: String) {
+        mediaLibrary = mediaLibrary.filterNot { it.uriString == uriString }
+        MediaLibraryStore.save(projectsDir, mediaLibrary)
+    }
+
     fun addUris(uris: List<Uri>) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         viewModelScope.launch {
             for (u in uris) {
                 val loaded = withContext(Dispatchers.IO) { load(u) }
@@ -477,15 +745,24 @@ class EditorViewModel @JvmOverloads constructor(
                 clips = clips + clip
                 if (thumb != null) thumbs[clip.id] = thumb
                 selectedId = clip.id
+                registerMediaLibraryEntry(
+                    uri = u,
+                    label = displayName(u),
+                    type = if (clip.isImage) MediaItemType.Image else MediaItemType.Video,
+                    durationMs = if (clip.isImage) 0L else clip.durationMs,
+                    w = clip.width,
+                    h = clip.height
+                )
             }
         }
     }
 
     fun addPipUris(uris: List<Uri>) {
+        if (trackLockedPip) { toast("PiP tracks are locked"); return }
         if (clips.isEmpty()) { toast("Add a main video or photo first before adding PiP"); return }
         viewModelScope.launch {
             for (u in uris) {
-                if (pipClips.size >= 4) { toast("Up to 4 PiP overlay tracks"); break }
+                if (pipClips.size >= 6) { toast("Up to 6 PiP overlay tracks"); break }
                 val loaded = withContext(Dispatchers.IO) { load(u) }
                 if (loaded == null) { toast("Could not read PiP media"); continue }
                 val (base, thumb) = loaded
@@ -516,13 +793,21 @@ class EditorViewModel @JvmOverloads constructor(
                 pipClips = pipClips + pip
                 if (thumb != null) pipThumbs[pip.id] = thumb
                 selectedPipId = pip.id
+                registerMediaLibraryEntry(
+                    uri = u,
+                    label = displayName(u),
+                    type = if (base.isImage) MediaItemType.Image else MediaItemType.Video,
+                    durationMs = if (base.isImage) 0L else base.durationMs,
+                    w = base.width,
+                    h = base.height
+                )
             }
         }
     }
 
     private fun load(uri: Uri): Pair<Clip, Bitmap?>? {
         val type = ctx.contentResolver.getType(uri) ?: ""
-        if (type.startsWith("image/")) {
+        if (type.startsWith("image/") || uri.toString().endsWith(".png", ignoreCase = true) || uri.toString().endsWith(".jpg", ignoreCase = true)) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             try {
                 ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -548,7 +833,7 @@ class EditorViewModel @JvmOverloads constructor(
         }
     }
 
-    // ---------- magnetic timeline snapping & clip operations ----------
+    // ---------- magnetic timeline snapping, markers, batch & clip operations ----------
     fun snapTimelineMs(candidateMs: Long, thresholdMs: Long = 250L): Long {
         if (!magneticSnap || clips.isEmpty()) return candidateMs.coerceAtLeast(0L)
         val anchors = mutableListOf(0L)
@@ -556,6 +841,7 @@ class EditorViewModel @JvmOverloads constructor(
         clips.forEach { acc += it.outputMs; anchors += acc }
         pipClips.forEach { anchors += it.offsetMs; anchors += it.timelineEndMs }
         audioTracks.forEach { anchors += it.offsetMs }
+        markers.forEach { anchors += it.timeMs }
         val closest = anchors.minByOrNull { abs(it - candidateMs) } ?: return candidateMs.coerceAtLeast(0L)
         return if (abs(closest - candidateMs) <= thresholdMs) closest else candidateMs.coerceAtLeast(0L)
     }
@@ -568,12 +854,235 @@ class EditorViewModel @JvmOverloads constructor(
         return (before + local).coerceIn(0L, totalMs)
     }
 
+    fun stepFrame(delta: Int) {
+        val c = selected ?: return
+        if (c.isImage) return
+        val frameMs = (1000L / (if (fps > 0) fps else 30).coerceAtLeast(15)).coerceAtLeast(16L)
+        val target = (player.currentPosition + delta * frameMs).coerceIn(0L, c.trimmedMs)
+        scrubTo(c, target)
+    }
+
+    fun addMarkerAtPlayhead(label: String = "Marker") {
+        if (clips.isEmpty()) return
+        val tMs = currentProjectCursorMs()
+        record(true)
+        val m = TimelineMarker(
+            id = nextId++,
+            timeMs = tMs,
+            label = label.ifBlank { "Marker ${markers.size + 1}" }
+        )
+        markers = (markers + m).sortedBy { it.timeMs }
+        toast("Added marker at ${fmt(tMs)}")
+    }
+
+    fun removeMarker(id: Long) {
+        record(true)
+        markers = markers.filterNot { it.id == id }
+    }
+
+    fun jumpToMarker(m: TimelineMarker) {
+        if (previewAll) { seekProject(m.timeMs); return }
+        var acc = 0L
+        for (c in clips) {
+            if (m.timeMs <= acc + c.outputMs || c == clips.last()) {
+                val local = ((m.timeMs - acc).coerceAtLeast(0L) * c.speed).toLong().coerceIn(0L, c.trimmedMs)
+                scrubTo(c, local)
+                return
+            }
+            acc += c.outputMs
+        }
+    }
+
+    fun toggleMultiSelectClip(id: Long) {
+        multiSelectedIds = if (id in multiSelectedIds) multiSelectedIds - id else multiSelectedIds + id
+    }
+
+    fun clearMultiSelection() {
+        multiSelectedIds = emptySet()
+    }
+
+    fun batchApplyFilter(filter: Filter) {
+        if (multiSelectedIds.isEmpty()) return
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        record(true)
+        clips = clips.map { if (it.id in multiSelectedIds) it.copy(filter = filter) else it }
+        selected?.let { applyClipSettings(it) }
+        toast("Applied ${filter.label} to ${multiSelectedIds.size} clip(s)")
+    }
+
+    fun batchMuteSelected(muted: Boolean) {
+        if (multiSelectedIds.isEmpty()) return
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        record(true)
+        clips = clips.map { if (it.id in multiSelectedIds && !it.isImage) it.copy(muted = muted) else it }
+        selected?.let { applyClipSettings(it) }
+    }
+
+    fun batchDeleteSelected() {
+        if (multiSelectedIds.isEmpty()) return
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        record(true)
+        clips = clips.filterNot { it.id in multiSelectedIds }
+        multiSelectedIds = emptySet()
+        fixSelection()
+    }
+
+    fun copySelectedAttributes() {
+        val c = selected ?: return
+        copiedAttributes = c.extractAttributes()
+        toast("Copied color & FX attributes")
+    }
+
+    fun pasteAttributesToSelected() {
+        val attrs = copiedAttributes ?: return
+        val targets = if (multiSelectedIds.isNotEmpty()) multiSelectedIds else setOfNotNull(selectedId)
+        if (targets.isEmpty() || trackLockedMain) return
+        record(true)
+        clips = clips.map { if (it.id in targets) it.applyAttributes(attrs) else it }
+        selected?.let { applyClipSettings(it) }
+        toast("Pasted attributes to ${targets.size} clip(s)")
+    }
+
+    fun saveCustomPreset(name: String) {
+        val c = selected ?: return
+        val clean = name.trim().ifBlank { "Look ${customPresets.size + 1}" }
+        val preset = CustomGradePreset(
+            id = System.currentTimeMillis(),
+            name = clean,
+            attributes = c.extractAttributes()
+        )
+        customPresets = (listOf(preset) + customPresets).take(40)
+        viewModelScope.launch(Dispatchers.IO) { CustomPresetStore.save(projectsDir, customPresets) }
+        toast("Saved preset \"$clean\"")
+    }
+
+    fun applyCustomPreset(preset: CustomGradePreset) {
+        val targets = if (multiSelectedIds.isNotEmpty()) multiSelectedIds else setOfNotNull(selectedId)
+        if (targets.isEmpty() || trackLockedMain) return
+        record(true)
+        clips = clips.map { if (it.id in targets) it.applyAttributes(preset.attributes) else it }
+        selected?.let { applyClipSettings(it) }
+        toast("Applied preset \"${preset.name}\"")
+    }
+
+    fun deleteCustomPreset(id: Long) {
+        customPresets = customPresets.filterNot { it.id == id }
+        viewModelScope.launch(Dispatchers.IO) { CustomPresetStore.save(projectsDir, customPresets) }
+    }
+
+    fun ensureClipFilmstrip(clip: Clip) {
+        if (clip.isImage || clipFilmstrips.containsKey(clip.id) || !filmstripLoading.add(clip.id)) return
+        viewModelScope.launch {
+            val frames = withContext(Dispatchers.IO) {
+                val out = mutableListOf<Bitmap>()
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(ctx, clip.uri)
+                    val count = 5
+                    val span = (clip.endMs - clip.startMs).coerceAtLeast(100L)
+                    for (i in 0 until count) {
+                        val tUs = (clip.startMs + (span * i) / count) * 1000L
+                        val b = r.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 144)
+                        if (b != null) out += b
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { r.release() }
+                }
+                out
+            }
+            if (frames.isNotEmpty()) clipFilmstrips[clip.id] = frames
+            filmstripLoading.remove(clip.id)
+        }
+    }
+
+    fun slipSelectedClip(deltaMs: Long) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        val c = selected ?: return
+        if (c.isImage) { toast("Photos don't have source range to slip"); return }
+        val window = c.trimmedMs
+        val maxStart = (c.durationMs - window).coerceAtLeast(0L)
+        val newStart = (c.startMs + deltaMs).coerceIn(0L, maxStart)
+        val newEnd = (newStart + window).coerceAtMost(c.durationMs)
+        if (newStart == c.startMs) return
+        record()
+        clips = clips.map { if (it.id == c.id) it.copy(startMs = newStart, endMs = newEnd) else it }
+        clipFilmstrips.remove(c.id)
+    }
+
+    fun reverseSelectedClip() {
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        if (reversingClip) return
+        val c = selected ?: return
+        if (c.isImage) { toast("Photos cannot be reversed"); return }
+        if (c.reversed && !c.originalUriBeforeReverse.isNullOrBlank()) {
+            val origUri = Uri.parse(c.originalUriBeforeReverse)
+            if (canOpen(origUri)) {
+                record(true)
+                clips = clips.map {
+                    if (it.id == c.id) it.copy(uri = origUri, reversed = false, originalUriBeforeReverse = null) else it
+                }
+                clipFilmstrips.remove(c.id)
+                selected?.let { applyPreview(it) }
+                toast("Restored original forward clip")
+                return
+            }
+        }
+        viewModelScope.launch {
+            reversingClip = true
+            reverseProgress = 0f
+            val outFile = File(reversedDir, "rev_${c.id}_${System.currentTimeMillis()}.mp4")
+            val ok = withContext(Dispatchers.IO) {
+                ReverseVideoProcessor.renderReversedClip(
+                    ctx = ctx,
+                    sourceUri = c.uri,
+                    startMs = c.startMs,
+                    endMs = c.endMs,
+                    outFile = outFile,
+                    onProgress = { p -> reverseProgress = p }
+                )
+            }
+            reversingClip = false
+            reverseProgress = 0f
+            if (!ok) {
+                toast("Could not reverse clip on this device")
+                return@launch
+            }
+            val revUri = Uri.fromFile(outFile)
+            val revDur = (c.endMs - c.startMs).coerceIn(250L, ReverseVideoProcessor.MAX_REVERSE_DURATION_MS)
+            val revThumb = withContext(Dispatchers.IO) {
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(ctx, revUri)
+                    r.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 240, 240)
+                } catch (_: Exception) { null } finally { runCatching { r.release() } }
+            }
+            record(true)
+            clips = clips.map {
+                if (it.id == c.id) it.copy(
+                    uri = revUri,
+                    durationMs = revDur,
+                    startMs = 0L,
+                    endMs = revDur,
+                    reversed = true,
+                    originalUriBeforeReverse = c.originalUriBeforeReverse ?: c.uri.toString()
+                ) else it
+            }
+            if (revThumb != null) thumbs[c.id] = revThumb
+            clipFilmstrips.remove(c.id)
+            selected?.let { applyPreview(it) }
+            toast("Clip reversed")
+        }
+    }
+
     fun update(id: Long, f: (Clip) -> Clip) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         record()
         clips = clips.map { if (it.id == id) f(it) else it }
     }
 
     fun split() {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         if (c.isImage) { toast("Photos can't be split. Drag the handles to set duration."); return }
         val pos = player.currentPosition
@@ -603,7 +1112,76 @@ class EditorViewModel @JvmOverloads constructor(
         selectedId = second.id
     }
 
+    fun freezeFrameAtPlayhead() {
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        val c = selected ?: return
+        if (c.isImage) { toast("Selected clip is already a photo"); return }
+        val localMs = player.currentPosition.coerceIn(0L, c.trimmedMs)
+        val absTimeMs = c.startMs + localMs
+        viewModelScope.launch {
+            val stillFile = File(projectsDir, "freeze_${System.currentTimeMillis()}.png")
+            val ok = withContext(Dispatchers.IO) { extractFreezeFramePng(ctx, c.uri, absTimeMs, stillFile) }
+            if (!ok) { toast("Could not capture frame at playhead"); return@launch }
+            val stillUri = Uri.fromFile(stillFile)
+            val bmp = withContext(Dispatchers.IO) { decodeBitmap(stillUri, 320) }
+            val freezeClip = Clip(
+                id = nextId++,
+                uri = stillUri,
+                durationMs = 60_000L,
+                width = c.width,
+                height = c.height,
+                startMs = 0L,
+                endMs = 2_500L,
+                isImage = true
+            )
+            record(true)
+            val idx = clips.indexOfFirst { it.id == c.id }
+            val mutable = clips.toMutableList()
+            if (localMs > 300L && localMs < c.trimmedMs - 300L) {
+                val at = c.startMs + localMs
+                val first = c.copy(endMs = at)
+                val second = c.copy(id = nextId++, startMs = at)
+                thumbs[c.id]?.let { thumbs[second.id] = it }
+                mutable[idx] = first
+                mutable.add(idx + 1, freezeClip)
+                mutable.add(idx + 2, second)
+            } else {
+                mutable.add(idx + 1, freezeClip)
+            }
+            if (bmp != null) thumbs[freezeClip.id] = bmp
+            clips = mutable
+            selectedId = freezeClip.id
+            toast("Inserted 2.5s freeze frame")
+        }
+    }
+
+    fun replaceSelectedClipMedia(uri: Uri) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
+        val c = selected ?: return
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { load(uri) }
+            if (loaded == null) { toast("Could not load replacement media"); return@launch }
+            val (fresh, bmp) = loaded
+            record(true)
+            val newEnd = minOf(c.trimmedMs, fresh.durationMs).coerceAtLeast(250L)
+            val replaced = c.copy(
+                uri = uri,
+                durationMs = fresh.durationMs,
+                width = fresh.width,
+                height = fresh.height,
+                isImage = fresh.isImage,
+                startMs = 0L,
+                endMs = newEnd
+            )
+            if (bmp != null) thumbs[c.id] = bmp
+            clips = clips.map { if (it.id == c.id) replaced else it }
+            applyClipSettings(replaced)
+            toast("Clip media replaced")
+        }
+    }
+
     fun trimToPlayhead(left: Boolean) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         if (c.isImage) { toast("Drag clip handles to change photo duration"); return }
         val pos = player.currentPosition
@@ -612,6 +1190,7 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun duplicate() {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         record(true)
         val copy = c.copy(id = nextId++, groupId = null)
@@ -622,6 +1201,7 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun toggleGroupWithNext() {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         val i = clips.indexOfFirst { it.id == c.id }
         if (c.groupId != null) {
@@ -639,17 +1219,34 @@ class EditorViewModel @JvmOverloads constructor(
         toast("Grouped 2 clips")
     }
 
-    fun delete() {
+    fun rippleDeleteSelected(forceRipple: Boolean = rippleEditEnabled) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
+        val clipStartMs = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
+        val removedMs = c.outputMs
         record(true)
         val i = clips.indexOfFirst { it.id == c.id }
         clips = if (c.groupId != null) clips.filter { it.groupId != c.groupId } else clips.filter { it.id != c.id }
+        if (forceRipple) {
+            pipClips = pipClips.map { p ->
+                if (p.offsetMs > clipStartMs) p.copy(offsetMs = (p.offsetMs - removedMs).coerceAtLeast(0L)) else p
+            }
+            audioTracks = audioTracks.map { a ->
+                if (a.offsetMs > clipStartMs) a.copy(offsetMs = (a.offsetMs - removedMs).coerceAtLeast(0L)) else a
+            }
+            markers = markers.map { m ->
+                if (m.timeMs > clipStartMs) m.copy(timeMs = (m.timeMs - removedMs).coerceAtLeast(0L)) else m
+            }
+        }
         selectedId = clips.getOrNull(minOf(i, clips.size - 1))?.id
         selectedLayerId = null
         if (clips.isEmpty()) { previewKey = null; previewImageId = -1L; previewBitmap = null; player.clearMediaItems() }
     }
 
+    fun delete() = rippleDeleteSelected(forceRipple = rippleEditEnabled)
+
     fun move(dir: Int) {
+        if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         val gid = c.groupId
         if (gid != null) {
@@ -676,11 +1273,13 @@ class EditorViewModel @JvmOverloads constructor(
 
     // ---------- PiP track operations ----------
     fun updatePip(id: Long, f: (PipClip) -> PipClip) {
+        if (trackLockedPip) { toast("PiP tracks are locked"); return }
         record()
         pipClips = pipClips.map { if (it.id == id) f(it) else it }
     }
 
     fun deletePip(id: Long) {
+        if (trackLockedPip) { toast("PiP tracks are locked"); return }
         record(true)
         pipClips = pipClips.filter { it.id != id }
         if (selectedPipId == id) selectedPipId = pipClips.firstOrNull()?.id
@@ -688,7 +1287,7 @@ class EditorViewModel @JvmOverloads constructor(
 
     fun duplicatePip(id: Long) {
         val p = pipClips.firstOrNull { it.id == id } ?: return
-        if (pipClips.size >= 4) { toast("Up to 4 PiP tracks"); return }
+        if (pipClips.size >= 6) { toast("Up to 6 PiP tracks"); return }
         record(true)
         val copy = p.copy(
             id = nextId++,
@@ -744,8 +1343,8 @@ class EditorViewModel @JvmOverloads constructor(
             toast("Move playhead inside the selected PiP track to split")
             return
         }
-        if (pipClips.size >= 4) {
-            toast("Up to 4 PiP tracks supported")
+        if (pipClips.size >= 6) {
+            toast("Up to 6 PiP tracks supported")
             return
         }
         val elapsedOutMs = cursorMs - p.offsetMs
@@ -795,7 +1394,7 @@ class EditorViewModel @JvmOverloads constructor(
     fun extractAudioFromSelectedClip() {
         val c = selected ?: return
         if (c.isImage) { toast("Selected clip is a photo (no audio to extract)"); return }
-        if (audioTracks.size >= 4) { toast("Up to 4 Audio Studio tracks"); return }
+        if (audioTracks.size >= 8) { toast("Up to 8 Audio Studio tracks"); return }
         val offsetBefore = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
         record(true)
         val track = AudioTrack(
@@ -820,7 +1419,7 @@ class EditorViewModel @JvmOverloads constructor(
     fun extractAudioFromSelectedPip() {
         val p = selectedPip ?: return
         if (p.isImage) { toast("Selected PiP is a photo (no audio to extract)"); return }
-        if (audioTracks.size >= 4) { toast("Up to 4 Audio Studio tracks"); return }
+        if (audioTracks.size >= 8) { toast("Up to 8 Audio Studio tracks"); return }
         record(true)
         val track = AudioTrack(
             id = nextId++,
@@ -902,6 +1501,49 @@ class EditorViewModel @JvmOverloads constructor(
             if (!pipPlayer.isPlaying) {
                 pipPlayer.play()
             }
+        }
+    }
+
+    /**
+     * Synchronizes [audioPreviewPlayer] with the top active unmuted Audio Studio track
+     * so background music, SFX, and voiceovers are audible live during preview playback.
+     */
+    fun syncAudioPreview(timelineMs: Long, mainIsPlaying: Boolean) {
+        val anySolo = audioTracks.any { it.solo && !it.muted }
+        val activeTrack = audioTracks.firstOrNull { t ->
+            if (t.muted || (anySolo && !t.solo)) return@firstOrNull false
+            val start = (t.offsetMs + t.delayMs).coerceAtLeast(0L)
+            val dur = if (t.loop) totalMs else (if (t.trimEndMs > t.trimStartMs) ((t.trimEndMs - t.trimStartMs) / t.speed).toLong() else t.durationMs.coerceAtLeast(3000L))
+            timelineMs in start until (start + dur)
+        }
+        if (activeTrack == null) {
+            if (audioPreviewPlayer.isPlaying) audioPreviewPlayer.pause()
+            return
+        }
+        val key = Triple(activeTrack.id, activeTrack.trimStartMs, activeTrack.trimEndMs)
+        if (key != audioPreviewKey) {
+            audioPreviewKey = key
+            val clipBuilder = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(activeTrack.trimStartMs)
+            if (activeTrack.trimEndMs > activeTrack.trimStartMs) clipBuilder.setEndPositionMs(activeTrack.trimEndMs)
+            val mi = MediaItem.Builder().setUri(activeTrack.uri).setClippingConfiguration(clipBuilder.build()).build()
+            audioPreviewPlayer.setMediaItem(mi)
+            audioPreviewPlayer.repeatMode = if (activeTrack.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            audioPreviewPlayer.prepare()
+        }
+        audioPreviewPlayer.volume = activeTrack.volume.coerceIn(0f, 1f)
+        audioPreviewPlayer.setPlaybackParameters(PlaybackParameters(activeTrack.speed, activeTrack.pitch))
+        val trackStart = (activeTrack.offsetMs + activeTrack.delayMs).coerceAtLeast(0L)
+        val rawPos = ((timelineMs - trackStart).coerceAtLeast(0L) * activeTrack.speed).toLong()
+        val targetPos = if (activeTrack.loop && activeTrack.durationMs > 200L) rawPos % activeTrack.durationMs else rawPos
+        val drift = abs(audioPreviewPlayer.currentPosition - targetPos)
+        if (!mainIsPlaying) {
+            if (audioPreviewPlayer.isPlaying) audioPreviewPlayer.pause()
+            if (drift > 140L) audioPreviewPlayer.seekTo(targetPos)
+        } else {
+            if (audioPreviewPlayer.playbackState == Player.STATE_ENDED || drift > 380L) {
+                audioPreviewPlayer.seekTo(targetPos)
+            }
+            if (!audioPreviewPlayer.isPlaying) audioPreviewPlayer.play()
         }
     }
 
@@ -1018,7 +1660,8 @@ class EditorViewModel @JvmOverloads constructor(
     }.getOrNull() ?: uri.lastPathSegment ?: "Audio"
 
     fun addAudio(uri: Uri, name: String? = null, offsetMs: Long = 0L, isVoiceover: Boolean = false) {
-        if (audioTracks.size >= 6) { toast("Up to 6 audio tracks"); return }
+        if (trackLockedAudio) { toast("Audio tracks are locked"); return }
+        if (audioTracks.size >= 8) { toast("Up to 8 audio tracks"); return }
         record(true)
         val first = audioTracks.isEmpty() && offsetMs == 0L && !isVoiceover
         val dur = runCatching {
@@ -1028,10 +1671,11 @@ class EditorViewModel @JvmOverloads constructor(
                 r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             } finally { runCatching { r.release() } }
         }.getOrDefault(0L)
+        val trackLabel = name ?: displayName(uri)
         audioTracks = audioTracks + AudioTrack(
             id = nextId++,
             uri = uri,
-            name = name ?: displayName(uri),
+            name = trackLabel,
             loop = first,
             offsetMs = snapTimelineMs(offsetMs),
             durationMs = dur,
@@ -1039,14 +1683,17 @@ class EditorViewModel @JvmOverloads constructor(
             voiceEnhance = isVoiceover
         )
         ensureWaveform(uri)
+        registerMediaLibraryEntry(uri, trackLabel, MediaItemType.Audio, dur, 0, 0)
     }
 
     fun updateAudio(id: Long, f: (AudioTrack) -> AudioTrack) {
+        if (trackLockedAudio) { toast("Audio tracks are locked"); return }
         record()
         audioTracks = audioTracks.map { if (it.id == id) f(it) else it }
     }
 
     fun removeAudio(id: Long) {
+        if (trackLockedAudio) { toast("Audio tracks are locked"); return }
         record(true)
         audioTracks = audioTracks.filter { it.id != id }
     }
@@ -1057,6 +1704,62 @@ class EditorViewModel @JvmOverloads constructor(
                 .sortedBy { it.t }
             t.copy(volumePoints = pts)
         }
+    }
+
+    fun addBuiltInSfx(sfx: BuiltInSfx) {
+        if (trackLockedAudio) { toast("Audio tracks are locked"); return }
+        if (audioTracks.size >= 8) { toast("Up to 8 audio tracks"); return }
+        val insertAt = currentProjectCursorMs()
+        viewModelScope.launch {
+            val wav = withContext(Dispatchers.IO) { BuiltInSfxGenerator.ensureSfxFile(ctx, sfx) }
+            addAudio(Uri.fromFile(wav), name = "SFX: ${sfx.label}", offsetMs = insertAt, isVoiceover = false)
+            toast("Added ${sfx.label} at ${fmt(insertAt)}")
+        }
+    }
+
+    fun runBeatDetection() {
+        val targetAudio = audioTracks.firstOrNull { !it.muted }
+        val targetClip = selected?.takeIf { !it.isImage }
+        val uri = targetAudio?.uri ?: targetClip?.uri
+        val baseOffsetMs = targetAudio?.offsetMs ?: if (targetClip != null) clips.takeWhile { it.id != targetClip.id }.sumOf { it.outputMs } else 0L
+        if (uri == null) { toast("Add an audio track or video clip first"); return }
+        viewModelScope.launch {
+            aiBusy = true
+            val peaks = waves[uri.toString()] ?: withContext(Dispatchers.IO) { Waveform.compute(ctx, uri) }
+            if (peaks != null && peaks.isNotEmpty()) {
+                waves[uri.toString()] = peaks
+                val result = MediaAnalyzer.detectBeatsFromPeaks(peaks)
+                lastBeatResult = result
+                if (result.beatsMs.isNotEmpty()) {
+                    record(true)
+                    val nonBeat = markers.filterNot { it.isBeat }
+                    val newBeatMarkers = result.beatsMs.take(80).mapIndexed { idx, bMs ->
+                        TimelineMarker(
+                            id = nextId++,
+                            timeMs = (baseOffsetMs + bMs).coerceAtMost(totalMs.coerceAtLeast(1000L)),
+                            label = "B${idx + 1}",
+                            color = 0xFF00E5FF.toInt(),
+                            isBeat = true
+                        )
+                    }
+                    markers = (nonBeat + newBeatMarkers).sortedBy { it.timeMs }
+                    toast("Detected ${newBeatMarkers.size} beats (~${result.bpm} BPM)")
+                } else {
+                    toast("No strong rhythmic beats detected")
+                }
+            } else {
+                toast("Could not decode audio peaks for beat detection")
+            }
+            aiBusy = false
+        }
+    }
+
+    fun clearBeatMarkers() {
+        if (markers.none { it.isBeat }) return
+        record(true)
+        markers = markers.filterNot { it.isBeat }
+        lastBeatResult = null
+        toast("Cleared beat markers")
     }
 
     fun ensureWaveform(uri: Uri) {
@@ -1194,21 +1897,24 @@ class EditorViewModel @JvmOverloads constructor(
         toast("Split into ${parts.size} scene(s)")
     }
 
-    fun applySmartVerticalReframe() {
+    fun applySmartReframe(targetAspect: Aspect = Aspect.R9x16) {
         val c = selected ?: return
+        val ratio = targetAspect.ratio ?: (9f / 16f)
         viewModelScope.launch {
             aiBusy = true
             val (cropL, cropR) = withContext(Dispatchers.IO) {
-                MediaAnalyzer.computeSmartVerticalReframe(ctx, c.uri, c.startMs + c.trimmedMs / 2, c.width, c.height)
+                MediaAnalyzer.computeSmartReframe(ctx, c.uri, c.startMs + c.trimmedMs / 2, c.width, c.height, ratio)
             }
             record(true)
-            aspect = Aspect.R9x16
+            aspect = targetAspect
             fill = true
             clips = clips.map { if (it.id == c.id) it.copy(cropL = cropL, cropR = cropR) else it }
             aiBusy = false
-            toast("Smart vertical reframe applied (9:16)")
+            toast("Smart reframe applied (${targetAspect.label})")
         }
     }
+
+    fun applySmartVerticalReframe() = applySmartReframe(Aspect.R9x16)
 
     fun requestAiEdits() {
         viewModelScope.launch {
@@ -1285,6 +1991,37 @@ class EditorViewModel @JvmOverloads constructor(
         update(c.id) { it.copy(keyframes = emptyList()) }
     }
 
+    fun duplicateKeyframe(index: Int) {
+        val c = selected ?: return
+        val k = c.keyframes.getOrNull(index) ?: return
+        val newT = (k.t + 0.1f).coerceIn(0f, 1f)
+        update(c.id) { cl ->
+            cl.copy(keyframes = (cl.keyframes + k.copy(t = newT)).sortedBy { it.t })
+        }
+    }
+
+    fun reverseKeyframes() {
+        val c = selected ?: return
+        if (c.keyframes.size < 2) return
+        update(c.id) { cl ->
+            cl.copy(keyframes = cl.keyframes.map { it.copy(t = (1f - it.t).coerceIn(0f, 1f)) }.sortedBy { it.t })
+        }
+        toast("Reversed keyframes")
+    }
+
+    fun copyClipKeyframes() {
+        val c = selected ?: return
+        copiedKeyframes = c.keyframes
+        toast("Copied ${c.keyframes.size} keyframe(s)")
+    }
+
+    fun pasteClipKeyframes() {
+        val c = selected ?: return
+        if (copiedKeyframes.isEmpty()) return
+        update(c.id) { it.copy(keyframes = copiedKeyframes) }
+        toast("Pasted ${copiedKeyframes.size} keyframe(s)")
+    }
+
     fun applyKfPreset(kind: Int) {
         val c = selected ?: return
         val kfs = when (kind) {
@@ -1357,6 +2094,66 @@ class EditorViewModel @JvmOverloads constructor(
         }
     }
 
+    fun addTitlePreset(preset: TitlePreset) {
+        val c = selected ?: return
+        val layer = buildTitlePresetLayer(nextId++, preset)
+        update(c.id) { it.copy(layers = it.layers + layer) }
+        selectedLayerId = layer.id
+        toast("Added ${preset.label} title")
+    }
+
+    fun importCustomFont(uri: Uri) {
+        val layerId = selectedLayerId ?: selected?.layers?.lastOrNull()?.id ?: run {
+            toast("Select a text layer first")
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = displayName(uri)
+                    val ext = name.substringAfterLast('.', "ttf").lowercase().take(4)
+                    val dest = File(fontsDir, "font_${System.currentTimeMillis()}.$ext")
+                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                        dest.outputStream().use { out -> inp.copyTo(out) }
+                    } ?: return@runCatching null
+                    // Validate font file loads cleanly
+                    Typeface.createFromFile(dest)
+                    dest.absolutePath to name.substringBeforeLast('.').take(18)
+                }.getOrNull()
+            }
+            if (result == null) {
+                toast("Invalid TTF/OTF font file")
+            } else {
+                updateLayer(layerId) { it.copy(customFontPath = result.first, customFontName = result.second) }
+                toast("Loaded font: ${result.second}")
+            }
+        }
+    }
+
+    fun addTextKeyframe(layerId: Long, frac: Float) {
+        val c = selected ?: return
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
+        val t = frac.coerceIn(0f, 1f)
+        val base = interpKeyframes(layer.keyframes, t).copy(t = t)
+        updateLayer(layerId) { l ->
+            l.copy(keyframes = (l.keyframes.filter { abs(it.t - t) > 0.02f } + base).sortedBy { it.t })
+        }
+    }
+
+    fun updateTextKeyframe(layerId: Long, index: Int, f: (Keyframe) -> Keyframe) {
+        updateLayer(layerId) { l ->
+            val list = l.keyframes.toMutableList()
+            if (index in list.indices) list[index] = f(list[index])
+            l.copy(keyframes = list.sortedBy { it.t })
+        }
+    }
+
+    fun deleteTextKeyframe(layerId: Long, index: Int) {
+        updateLayer(layerId) { l ->
+            l.copy(keyframes = l.keyframes.filterIndexed { i, _ -> i != index })
+        }
+    }
+
     fun deleteLayer(layerId: Long) {
         val c = selected ?: return
         record(true)
@@ -1376,7 +2173,19 @@ class EditorViewModel @JvmOverloads constructor(
     private fun applyClipSettings(c: Clip, kfFrac: Float = -1f) {
         player.setPlaybackParameters(PlaybackParameters(c.speed))
         player.volume = if (c.muted) 0f else c.volume.coerceAtMost(1f)
-        player.setVideoEffects(buildVideoEffects(ctx, c, null, false, 0, kfFrac))
+        player.setVideoEffects(
+            buildVideoEffects(
+                ctx = ctx,
+                c = c,
+                presentation = null,
+                forExport = false,
+                fps = 0,
+                kfFrac = kfFrac,
+                bypassGrading = bypassGrading,
+                canvasBackground = canvasBackground,
+                fillFrame = fill
+            )
+        )
     }
 
     fun applyPreview(c: Clip, kfFrac: Float = -1f) {
@@ -1405,6 +2214,7 @@ class EditorViewModel @JvmOverloads constructor(
     fun scrubTo(c: Clip, localMs: Long) {
         player.pause()
         pipPlayer.pause()
+        audioPreviewPlayer.pause()
         if (previewAll) {
             previewAll = false; player.clearMediaItems(); previewKey = null
             if (c.id == selectedId) { selected?.let { applyPreview(it) } }
@@ -1418,6 +2228,7 @@ class EditorViewModel @JvmOverloads constructor(
         val before = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
         val timelineMs = before + (localMs / c.speed).toLong()
         syncPipPlayback(timelineMs, mainIsPlaying = false)
+        syncAudioPreview(timelineMs, mainIsPlaying = false)
     }
 
     fun playAll() {
@@ -1433,6 +2244,7 @@ class EditorViewModel @JvmOverloads constructor(
         player.play()
         val startTimelineMs = vids.take(start).sumOf { it.outputMs }
         syncPipPlayback(startTimelineMs, mainIsPlaying = true)
+        syncAudioPreview(startTimelineMs, mainIsPlaying = true)
     }
 
     private fun syncPlaylistItem() {
@@ -1446,6 +2258,7 @@ class EditorViewModel @JvmOverloads constructor(
         previewAll = false
         player.pause(); player.clearMediaItems(); previewKey = null
         pipPlayer.pause()
+        audioPreviewPlayer.pause()
         selected?.let { applyPreview(it) }
     }
 
@@ -1454,6 +2267,7 @@ class EditorViewModel @JvmOverloads constructor(
         previewAll = false
         player.pause(); player.clearMediaItems(); previewKey = null
         pipPlayer.pause()
+        audioPreviewPlayer.pause()
         viewModelScope.launch { delay(150); selected?.let { applyPreview(it) } }
     }
 
@@ -1473,6 +2287,7 @@ class EditorViewModel @JvmOverloads constructor(
             if (ms < acc + c.outputMs || i == playlist.lastIndex) {
                 player.seekTo(i, ((ms - acc) * c.speed).toLong().coerceAtLeast(0L))
                 syncPipPlayback(ms, mainIsPlaying = player.isPlaying)
+                syncAudioPreview(ms, mainIsPlaying = player.isPlaying)
                 return
             }
             acc += c.outputMs
@@ -1484,12 +2299,15 @@ class EditorViewModel @JvmOverloads constructor(
         if (player.isPlaying) {
             player.pause()
             pipPlayer.pause()
+            audioPreviewPlayer.pause()
         } else {
             if (player.playbackState == Player.STATE_ENDED) {
                 if (previewAll) player.seekTo(0, 0L) else player.seekTo(0)
             }
             player.play()
-            syncPipPlayback(currentProjectCursorMs(), mainIsPlaying = true)
+            val cur = currentProjectCursorMs()
+            syncPipPlayback(cur, mainIsPlaying = true)
+            syncAudioPreview(cur, mainIsPlaying = true)
         }
     }
 
@@ -1497,10 +2315,11 @@ class EditorViewModel @JvmOverloads constructor(
     fun applyPreset(kind: Int) {
         val maxQ = capabilities.supportedResolutions.last()
         when (kind) {
-            0 -> { aspect = Aspect.R9x16; quality = minOf(1080, maxQ); fill = true; fps = 30; bitrateLevel = 2; customBitrateMbps = 0f }
-            1 -> { aspect = Aspect.R16x9; quality = minOf(1080, maxQ); fill = true; fps = 0; bitrateLevel = 2; customBitrateMbps = 0f }
-            2 -> { aspect = Aspect.R4x5; quality = minOf(1080, maxQ); fill = true; fps = 30; bitrateLevel = 1; customBitrateMbps = 0f }
-            3 -> { aspect = Aspect.R9x16; quality = 720; fill = true; fps = 30; bitrateLevel = 1; customBitrateMbps = 0f }
+            0 -> { aspect = Aspect.R9x16; quality = minOf(1080, maxQ); fill = true; fps = 30; bitrateLevel = 2; customBitrateMbps = 0f; audioBitrateKbps = 192 }
+            1 -> { aspect = Aspect.R16x9; quality = minOf(1080, maxQ); fill = true; fps = 0; bitrateLevel = 2; customBitrateMbps = 0f; audioBitrateKbps = 256 }
+            2 -> { aspect = Aspect.R4x5; quality = minOf(1080, maxQ); fill = true; fps = 30; bitrateLevel = 1; customBitrateMbps = 0f; audioBitrateKbps = 192 }
+            3 -> { aspect = Aspect.R9x16; quality = 720; fill = true; fps = 30; bitrateLevel = 1; customBitrateMbps = 0f; audioBitrateKbps = 128 }
+            4 -> { aspect = Aspect.R16x9; quality = minOf(1440, maxQ); fill = true; fps = 60.takeIf { it in capabilities.supportedFps } ?: 0; bitrateLevel = 3; customBitrateMbps = 0f; audioBitrateKbps = 320 }
         }
     }
 
@@ -1525,20 +2344,23 @@ class EditorViewModel @JvmOverloads constructor(
         return (w.toLong() * h * f * bpp * codecFactor).toInt().coerceIn(1_500_000, 60_000_000)
     }
 
-    private fun preflight(): String? {
-        clips.forEachIndexed { i, c ->
+    private fun preflight(
+        clipsSnapshot: List<Clip>,
+        pipsSnapshot: List<PipClip>,
+        tracksSnapshot: List<AudioTrack>,
+        needBytes: Long
+    ): String? {
+        clipsSnapshot.forEachIndexed { i, c ->
             if (!canOpen(c.uri)) return "Clip ${i + 1} is no longer available. Delete or re-import it."
         }
-        pipClips.forEachIndexed { i, p ->
+        pipsSnapshot.forEachIndexed { i, p ->
             if (!canOpen(p.uri)) return "PiP track ${i + 1} (“${p.label}”) is no longer available."
         }
-        audioTracks.forEach {
+        tracksSnapshot.forEach {
             if (!canOpen(it.uri)) return "Audio track “${it.name}” is no longer available."
         }
-        val (w, h) = outputSize()
-        val need = (totalMs / 1000.0 * effectiveBitrateBps(w, h) / 8.0 * 2.2).toLong() + 30_000_000L
         val free = StatFs(ctx.cacheDir.path).availableBytes
-        if (free < need) return "Not enough free storage. Free about ${need / 1_000_000} MB and retry."
+        if (free < needBytes) return "Not enough free storage. Free about ${needBytes / 1_000_000} MB and retry."
         return null
     }
 
@@ -1546,9 +2368,15 @@ class EditorViewModel @JvmOverloads constructor(
         if (clips.isEmpty() || export is ExportState.Running) return
         player.pause()
         pipPlayer.pause()
+        audioPreviewPlayer.pause()
+        val clipsSnap = clips.toList()
+        val pipsSnap = pipClips.toList()
+        val tracksSnap = audioTracks.toList()
+        val (w, h) = outputSize()
+        val needBytes = (totalMs / 1000.0 * effectiveBitrateBps(w, h) / 8.0 * 2.2).toLong() + 30_000_000L
         export = ExportState.Running(0f, "Checking media & encoder…")
         viewModelScope.launch {
-            val problem = withContext(Dispatchers.IO) { preflight() }
+            val problem = withContext(Dispatchers.IO) { preflight(clipsSnap, pipsSnap, tracksSnap, needBytes) }
             if (problem != null) { export = ExportState.Failed(problem); return@launch }
             runExport(useFallbackCodec = false)
         }
@@ -1566,7 +2394,9 @@ class EditorViewModel @JvmOverloads constructor(
             tracks = audioTracks,
             pipClips = pipClips,
             fps = fps,
-            pipFallbacks = pipThumbs.toMap()
+            pipFallbacks = pipThumbs.toMap(),
+            canvasBackground = canvasBackground,
+            fillFrame = fill
         )
         val out = File(ctx.cacheDir, "export_${System.currentTimeMillis()}.mp4")
         activeExportFile = out
@@ -1593,7 +2423,6 @@ class EditorViewModel @JvmOverloads constructor(
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     viewModelScope.launch {
                         export = ExportState.Running(0.98f, "Validating MP4 streams…")
-                        val expectAudio = audioTracks.isNotEmpty() || clips.any { !it.isImage && !it.muted }
                         val validation = withContext(Dispatchers.IO) { ExportValidator.validate(out, expectAudio = false) }
                         if (!validation.valid) {
                             out.delete()
@@ -1603,6 +2432,16 @@ class EditorViewModel @JvmOverloads constructor(
                         }
                         val uri = withContext(Dispatchers.IO) { saveToGallery(out) }
                         activeExportFile = null
+                        if (uri != null) {
+                            val entry = ExportHistoryEntry(
+                                id = System.currentTimeMillis(),
+                                projectName = projectName,
+                                uriString = uri.toString(),
+                                summary = validation.summary
+                            )
+                            exportHistory = (listOf(entry) + exportHistory).take(30)
+                            ExportHistoryStore.save(projectsDir, exportHistory)
+                        }
                         export = if (uri != null) ExportState.Done(uri, validation)
                         else ExportState.Failed("Could not save to Movies/VideoEditor. Check free storage.")
                         ExportService.stop(ctx, if (uri != null) "Saved (${validation.summary})" else null)
@@ -1682,5 +2521,6 @@ class EditorViewModel @JvmOverloads constructor(
         activeExportFile?.delete()
         player.release()
         pipPlayer.release()
+        audioPreviewPlayer.release()
     }
 }

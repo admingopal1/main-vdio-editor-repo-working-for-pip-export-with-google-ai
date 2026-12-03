@@ -6,8 +6,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,12 +51,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Compare
+import com.app.videoeditor.BlendModeType
+import com.app.videoeditor.CanvasBackgroundMode
 import com.app.videoeditor.Clip
 import com.app.videoeditor.EditorViewModel
 import com.app.videoeditor.Filter
 import com.app.videoeditor.PipClip
 import com.app.videoeditor.fmt
 import com.app.videoeditor.interpKeyframes
+import com.app.videoeditor.ui.theme.StudioAccentAmber
 import com.app.videoeditor.ui.theme.StudioBg
 import com.app.videoeditor.ui.theme.StudioBorder
 import com.app.videoeditor.ui.theme.StudioPipCoral
@@ -92,24 +99,41 @@ fun PreviewCanvas(
         val canvasWPx = with(density) { canvasW.toPx() }.coerceAtLeast(1f)
         val canvasHPx = with(density) { canvasH.toPx() }.coerceAtLeast(1f)
 
+        val bgBrush = when (vm.canvasBackground.mode) {
+            CanvasBackgroundMode.Black -> Brush.verticalGradient(listOf(Color.Black, Color.Black))
+            CanvasBackgroundMode.Solid -> {
+                val c = Color(vm.canvasBackground.primaryColor)
+                Brush.verticalGradient(listOf(c, c))
+            }
+            CanvasBackgroundMode.Gradient -> Brush.verticalGradient(
+                listOf(Color(vm.canvasBackground.primaryColor), Color(vm.canvasBackground.secondaryColor))
+            )
+        }
+
         Box(
             Modifier
                 .size(canvasW, canvasH)
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color.Black)
+                .background(bgBrush)
                 .border(1.dp, StudioBorder.copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center
         ) {
             // 1. Primary video player
             AndroidView(
-                factory = { c -> PlayerView(c).apply { useController = false; player = vm.player } },
+                factory = { c ->
+                    PlayerView(c).apply {
+                        useController = false
+                        player = vm.player
+                        setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    }
+                },
                 update = { it.resizeMode = if (vm.fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT },
                 modifier = Modifier.fillMaxSize()
             )
 
             // 2. Primary photo preview
             if (clip != null && clip.isImage && !vm.previewAll) {
-                Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().background(bgBrush), contentAlignment = Alignment.Center) {
                     vm.previewBitmap?.let { bmp ->
                         Image(
                             bitmap = bmp.asImageBitmap(),
@@ -122,7 +146,7 @@ fun PreviewCanvas(
                                     scaleY = clip.zoom * (if (clip.flipV) -1f else 1f)
                                 },
                             contentScale = if (vm.fill) ContentScale.Crop else ContentScale.Fit,
-                            colorFilter = imageFilter(clip)
+                            colorFilter = if (vm.bypassGrading) null else imageFilter(clip)
                         )
                     }
                 }
@@ -130,7 +154,7 @@ fun PreviewCanvas(
 
             // 3. Live Picture-in-Picture overlay layers (sorted bottom-to-top by zIndex, interactive drag!)
             val activePips = vm.pipClips
-                .filter { timelineMs in it.offsetMs..it.timelineEndMs || it.id == vm.selectedPipId }
+                .filter { it.visible && (timelineMs in it.offsetMs..it.timelineEndMs || it.id == vm.selectedPipId) }
                 .sortedBy { it.zIndex }
             val activeVideoPipId = vm.activeVideoPip(timelineMs)?.id
 
@@ -195,8 +219,70 @@ fun PreviewCanvas(
                 Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(0.12f).background(Color(0x33FF3B30)))
             }
 
-            // 6. Crisp HUD timecode & PiP count badge
+            // 6. Crisp HUD timecode, PiP count, Before/After grade toggle & frame steppers
             if (clip != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!clip.isImage) {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xB3090A0F))
+                                .border(0.5.dp, StudioBorder, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.ChevronLeft,
+                                contentDescription = "Previous frame",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clickable { vm.stepFrame(-1) }
+                                    .testTag("step_back_frame_button")
+                            )
+                            Text("1f", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = "Next frame",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clickable { vm.stepFrame(1) }
+                                    .testTag("step_forward_frame_button")
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (vm.bypassGrading) StudioAccentAmber.copy(alpha = 0.9f) else Color(0xB3090A0F))
+                            .border(0.5.dp, if (vm.bypassGrading) StudioAccentAmber else StudioBorder, RoundedCornerShape(8.dp))
+                            .clickable { vm.bypassGrading = !vm.bypassGrading }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .testTag("compare_grade_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Compare,
+                            contentDescription = "Before and after grade toggle",
+                            tint = if (vm.bypassGrading) Color.Black else Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            if (vm.bypassGrading) "Orig" else "Grade",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (vm.bypassGrading) Color.Black else Color.White
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -218,6 +304,13 @@ fun PreviewCanvas(
                             Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, tint = StudioPipCoral, modifier = Modifier.size(12.dp))
                             Text("${vm.pipClips.size} PiP", style = MaterialTheme.typography.labelSmall, color = StudioPipCoral)
                         }
+                    }
+                    if (vm.reversingClip) {
+                        Text(
+                            "Reversing ${(vm.reverseProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioAccentAmber
+                        )
                     }
                 }
             }
@@ -274,16 +367,16 @@ private fun PipPreviewTile(
             detectTapGestures { onSelect() }
         }
         .pointerInput(pip.id, canvasWPx, canvasHPx) {
-            detectDragGestures(
-                onDragStart = { onSelect() }
-            ) { change, dragAmount ->
-                change.consume()
-                val dxNorm = (dragAmount.x / (canvasWPx * 0.5f))
-                val dyNorm = (-dragAmount.y / (canvasHPx * 0.5f))
+            detectTransformGestures { _, pan, zoom, rotationChange ->
+                onSelect()
+                val dxNorm = (pan.x / (canvasWPx * 0.5f))
+                val dyNorm = (-pan.y / (canvasHPx * 0.5f))
                 vm.updatePip(pip.id) {
                     it.copy(
                         x = (it.x + dxNorm).coerceIn(-0.95f, 0.95f),
-                        y = (it.y + dyNorm).coerceIn(-0.95f, 0.95f)
+                        y = (it.y + dyNorm).coerceIn(-0.95f, 0.95f),
+                        scale = (it.scale * zoom).coerceIn(0.15f, 1.2f),
+                        rotation = ((it.rotation + rotationChange + 180f) % 360f + 360f) % 360f - 180f
                     )
                 }
             }
@@ -307,6 +400,17 @@ private fun PipPreviewTile(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop
                 )
+            }
+        }
+        if (isSelected && pip.blendMode != BlendModeType.Normal) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(3.dp)
+                    .background(Color(0xBB090A0F), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            ) {
+                Text(pip.blendMode.label, style = MaterialTheme.typography.labelSmall, color = StudioAccentAmber)
             }
         }
     }

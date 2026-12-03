@@ -121,11 +121,16 @@ uniform float uTint;
 uniform float uGamma;
 uniform float uGrain;
 uniform float uColorFade;
+uniform vec3 uRgbGain;
+uniform float uSplitShadow;
+uniform float uSplitHighlight;
 uniform float uChromatic;
 uniform float uPixelation;
 uniform float uGlitch;
 uniform float uLightLeak;
 uniform float uPosterize;
+uniform float uVhs;
+uniform float uMotionBlur;
 uniform float uChromaEnabled;
 uniform vec3 uChromaKeyColor;
 uniform float uChromaTol;
@@ -164,19 +169,35 @@ void main() {
     uv = (floor(uv * blocks) + 0.5) / blocks;
   }
 
-  // 0b. Scanline Glitch displacement
+  // 0b. Scanline Glitch & VHS tracking wobble
   if (uGlitch > 0.005) {
     float band = floor(uv.y * 24.0);
     float trigger = step(1.0 - uGlitch * 0.45, rand2d(vec2(band, floor(uTimeSec * 14.0))));
     float jitter = (rand2d(vec2(band, uTimeSec)) - 0.5) * 0.14 * uGlitch * trigger;
     uv.x = clamp(uv.x + jitter, 0.0, 1.0);
   }
+  if (uVhs > 0.005) {
+    float wobble = sin(uv.y * 42.0 + uTimeSec * 9.0) * 0.004 * uVhs;
+    float trackBar = smoothstep(0.94, 1.0, sin(uv.y * 6.0 - uTimeSec * 1.8)) * 0.018 * uVhs;
+    uv.x = clamp(uv.x + wobble + trackBar, 0.0, 1.0);
+  }
 
   vec4 base = texture2D(uTexSampler, uv);
   vec3 col = base.rgb;
 
-  // 0c. Chromatic Aberration / RGB Split
-  float rgbOffset = max(uChromatic * 0.015, uGlitch * 0.01);
+  // 0c. Directional Motion Blur (5-tap velocity streak)
+  if (uMotionBlur > 0.005) {
+    vec2 mStep = vec2(uTexelSize.x * 16.0 * uMotionBlur, uTexelSize.y * 4.0 * uMotionBlur);
+    vec3 mAcc = col;
+    mAcc += texture2D(uTexSampler, clamp(uv - mStep * 2.0, 0.0, 1.0)).rgb;
+    mAcc += texture2D(uTexSampler, clamp(uv - mStep, 0.0, 1.0)).rgb;
+    mAcc += texture2D(uTexSampler, clamp(uv + mStep, 0.0, 1.0)).rgb;
+    mAcc += texture2D(uTexSampler, clamp(uv + mStep * 2.0, 0.0, 1.0)).rgb;
+    col = mAcc * 0.2;
+  }
+
+  // 0d. Chromatic Aberration / RGB Split & VHS chroma bleed
+  float rgbOffset = max(uChromatic * 0.015, max(uGlitch * 0.01, uVhs * 0.007));
   if (rgbOffset > 0.0005) {
     vec2 dir = (uv - vec2(0.5)) * rgbOffset;
     col.r = texture2D(uTexSampler, clamp(uv + dir, 0.0, 1.0)).r;
@@ -241,12 +262,26 @@ void main() {
     col += vec3(uBlacks * 0.18 * blackMask);
     col += vec3(uWhites * 0.18 * whiteMask);
   }
+  col *= uRgbGain;
+  if (abs(uSplitShadow) > 0.005 || abs(uSplitHighlight) > 0.005) {
+    float lumS = dot(clamp(col, 0.0, 1.0), vec3(0.299, 0.587, 0.114));
+    float sMask = 1.0 - smoothstep(0.0, 0.55, lumS);
+    float hMask = smoothstep(0.45, 1.0, lumS);
+    vec3 shadowShift = vec3(uSplitShadow * 0.16, uSplitShadow * 0.04, -uSplitShadow * 0.16);
+    vec3 highShift = vec3(uSplitHighlight * 0.16, uSplitHighlight * 0.05, -uSplitHighlight * 0.16);
+    col += shadowShift * sMask + highShift * hMask;
+  }
   col = clamp(col, 0.0, 1.0);
   if (abs(uGamma - 1.0) > 0.005) {
     col = pow(col, vec3(1.0 / max(0.3, uGamma)));
   }
   if (uColorFade > 0.001) {
     col = mix(col, max(col, vec3(0.11, 0.10, 0.12)), clamp(uColorFade, 0.0, 1.0) * 0.7);
+  }
+  if (uVhs > 0.005) {
+    float scan = 1.0 - (0.22 * uVhs * (0.5 + 0.5 * sin(uv.y * 420.0)));
+    float snow = (rand2d(uv * 2.0 + fract(uTimeSec * 3.0)) - 0.5) * 0.18 * uVhs;
+    col = clamp(col * scan + vec3(snow), 0.0, 1.0);
   }
 
   // 3. 3D LUT color grading
@@ -353,11 +388,18 @@ class CinematicGradeGlEffect(
     private val gamma: Float = 1f,
     private val grain: Float = 0f,
     private val colorFade: Float = 0f,
+    private val redGain: Float = 1f,
+    private val greenGain: Float = 1f,
+    private val blueGain: Float = 1f,
+    private val shadowTintWarmth: Float = 0f,
+    private val highlightTintWarmth: Float = 0f,
     private val chromaticAberration: Float = 0f,
     private val pixelation: Float = 0f,
     private val glitch: Float = 0f,
     private val lightLeak: Float = 0f,
     private val posterize: Float = 0f,
+    private val vhs: Float = 0f,
+    private val motionBlur: Float = 0f,
     private val chromaKeyEnabled: Boolean = false,
     private val chromaKeyColor: Int = Color.GREEN,
     private val chromaKeyTolerance: Float = 0.35f,
@@ -373,7 +415,8 @@ class CinematicGradeGlEffect(
         return CinematicGradeShaderProgram(
             useHdr, blur, sharpen, glow, vignette, shadows, highlights,
             exposure, whites, blacks, vibrance, tint, gamma, grain, colorFade,
-            chromaticAberration, pixelation, glitch, lightLeak, posterize,
+            redGain, greenGain, blueGain, shadowTintWarmth, highlightTintWarmth,
+            chromaticAberration, pixelation, glitch, lightLeak, posterize, vhs, motionBlur,
             chromaKeyEnabled, chromaKeyColor, chromaKeyTolerance,
             maskShape, maskFeather, maskInverted, maskExpansion, lut, lutIntensity
         )
@@ -385,8 +428,11 @@ class CinematicGradeGlEffect(
             abs(exposure) <= 0.001f && abs(whites) <= 0.001f && abs(blacks) <= 0.001f &&
             abs(vibrance) <= 0.001f && abs(tint) <= 0.001f && abs(gamma - 1f) <= 0.005f &&
             grain <= 0.001f && colorFade <= 0.001f &&
+            abs(redGain - 1f) <= 0.005f && abs(greenGain - 1f) <= 0.005f && abs(blueGain - 1f) <= 0.005f &&
+            abs(shadowTintWarmth) <= 0.005f && abs(highlightTintWarmth) <= 0.005f &&
             chromaticAberration <= 0.001f && pixelation <= 0.001f &&
             glitch <= 0.001f && lightLeak <= 0.001f && posterize <= 0.001f &&
+            vhs <= 0.001f && motionBlur <= 0.001f &&
             !chromaKeyEnabled && maskShape == MaskShape.None && lut == null
     }
 }
@@ -407,11 +453,18 @@ private class CinematicGradeShaderProgram(
     private val gamma: Float,
     private val grain: Float,
     private val colorFade: Float,
+    private val redGain: Float,
+    private val greenGain: Float,
+    private val blueGain: Float,
+    private val shadowTintWarmth: Float,
+    private val highlightTintWarmth: Float,
     private val chromaticAberration: Float,
     private val pixelation: Float,
     private val glitch: Float,
     private val lightLeak: Float,
     private val posterize: Float,
+    private val vhs: Float,
+    private val motionBlur: Float,
     private val chromaKeyEnabled: Boolean,
     private val chromaKeyColor: Int,
     private val chromaKeyTolerance: Float,
@@ -480,11 +533,16 @@ private class CinematicGradeShaderProgram(
         glProgram.setFloatUniform("uGamma", gamma)
         glProgram.setFloatUniform("uGrain", grain)
         glProgram.setFloatUniform("uColorFade", colorFade)
+        glProgram.setFloatsUniform("uRgbGain", floatArrayOf(redGain, greenGain, blueGain))
+        glProgram.setFloatUniform("uSplitShadow", shadowTintWarmth)
+        glProgram.setFloatUniform("uSplitHighlight", highlightTintWarmth)
         glProgram.setFloatUniform("uChromatic", chromaticAberration)
         glProgram.setFloatUniform("uPixelation", pixelation)
         glProgram.setFloatUniform("uGlitch", glitch)
         glProgram.setFloatUniform("uLightLeak", lightLeak)
         glProgram.setFloatUniform("uPosterize", posterize)
+        glProgram.setFloatUniform("uVhs", vhs)
+        glProgram.setFloatUniform("uMotionBlur", motionBlur)
         glProgram.setFloatUniform("uChromaEnabled", if (chromaKeyEnabled) 1f else 0f)
         glProgram.setFloatsUniform(
             "uChromaKeyColor",

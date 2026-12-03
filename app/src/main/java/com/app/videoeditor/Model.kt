@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
 
-const val PROJECT_SCHEMA_VERSION = 2
+const val PROJECT_SCHEMA_VERSION = 3
 
 enum class Filter(val label: String) {
     None("None"), Gray("B&W"), Noir("Noir"), Sepia("Sepia"), Vintage("Vintage"), Cinema("Cinema"),
@@ -31,7 +31,9 @@ enum class TransitionType(val label: String) {
     WipeLeft("Wipe Left"),
     WipeUp("Wipe Up"),
     SpinIn("Spin Cut"),
-    Reveal("Reveal")
+    Reveal("Reveal"),
+    GlitchCut("Glitch Cut"),
+    CircleMask("Circle Wipe")
 }
 
 enum class MaskShape(val label: String) {
@@ -81,7 +83,13 @@ data class TimelineMarker(
     val id: Long,
     val timeMs: Long,
     val label: String = "Marker",
-    val color: Int = 0xFFFFB84D.toInt()
+    val color: Int = 0xFFFFB84D.toInt(),
+    val isBeat: Boolean = false
+)
+
+data class BeatAnalysisResult(
+    val bpm: Int,
+    val beatsMs: List<Long>
 )
 
 enum class MediaItemType(val label: String) { Video("Video"), Image("Photo"), Audio("Audio") }
@@ -167,7 +175,9 @@ data class AudioTrack(
     val speed: Float = 1f,              // 0.5..2.0
     val pan: Float = 0f,                // -1 left .. +1 right
     val echoAmount: Float = 0f,         // 0..0.85
-    val delayMs: Long = 0L              // fine audio sync nudge -500..+500 ms
+    val delayMs: Long = 0L,             // fine audio sync nudge -500..+500 ms
+    val compressorAmount: Float = 0f,   // 0..1 dynamics compressor
+    val reverbAmount: Float = 0f        // 0..1 multi-tap studio reverb
 )
 
 /**
@@ -248,7 +258,7 @@ fun interpVolume(points: List<VolumePoint>, t: Float, baseVolume: Float): Float 
 }
 
 enum class TextAnim(val label: String) {
-    None("None"), Fade("Fade in"), Pop("Pop"), SlideUp("Slide up"), Typewriter("Word pop")
+    None("None"), Fade("Fade in"), Pop("Pop"), Bounce("Bounce"), SlideUp("Slide up"), Typewriter("Word pop")
 }
 
 enum class Aspect(val label: String, val ratio: Float?) {
@@ -289,7 +299,11 @@ data class TextLayer(
     val lineSpacing: Float = 1.15f,    // 0.9..2.0 multiplier
     val alignment: Int = 1,            // 0=Left, 1=Center, 2=Right
     val rotation: Float = 0f,          // -180..180 deg
-    val gradientEndColor: Int? = null
+    val gradientEndColor: Int? = null,
+    val customFontPath: String? = null,
+    val customFontName: String? = null,
+    val glowEnabled: Boolean = false,
+    val keyframes: List<Keyframe> = emptyList()
 )
 
 /**
@@ -368,6 +382,11 @@ data class Clip(
     val gamma: Float = 1f,              // 0.5..2.0
     val grain: Float = 0f,              // 0..1 film grain
     val colorFade: Float = 0f,          // 0..1 faded film blacks
+    val redGain: Float = 1f,            // 0.5..1.5 RGB balance
+    val greenGain: Float = 1f,          // 0.5..1.5
+    val blueGain: Float = 1f,           // 0.5..1.5
+    val shadowTintWarmth: Float = 0f,   // -1 cool teal .. +1 warm amber split tone
+    val highlightTintWarmth: Float = 0f,// -1 cool .. +1 warm split tone
     // Core + Extended GPU FX
     val blur: Float = 0f,               // 0..1
     val sharpen: Float = 0f,            // 0..1
@@ -380,6 +399,8 @@ data class Clip(
     val glitch: Float = 0f,             // 0..1
     val lightLeak: Float = 0f,          // 0..1
     val posterize: Float = 0f,          // 0..1
+    val vhs: Float = 0f,                // 0..1 retro VHS scanlines/bleed
+    val motionBlur: Float = 0f,         // 0..1 directional motion blur
     // Chroma Key & Masking
     val chromaKeyEnabled: Boolean = false,
     val chromaKeyColor: Int = 0xFF00FF00.toInt(),
@@ -400,6 +421,7 @@ data class Clip(
     val transitionMs: Long = 0L,
     val groupId: Long? = null,
     val reversed: Boolean = false,
+    val originalUriBeforeReverse: String? = null,
     val layers: List<TextLayer> = emptyList(),
     val keyframes: List<Keyframe> = emptyList()
 ) {
@@ -421,6 +443,11 @@ data class ClipAttributes(
     val gamma: Float,
     val grain: Float,
     val colorFade: Float,
+    val redGain: Float = 1f,
+    val greenGain: Float = 1f,
+    val blueGain: Float = 1f,
+    val shadowTintWarmth: Float = 0f,
+    val highlightTintWarmth: Float = 0f,
     val blur: Float,
     val sharpen: Float,
     val glow: Float,
@@ -432,6 +459,8 @@ data class ClipAttributes(
     val glitch: Float,
     val lightLeak: Float,
     val posterize: Float,
+    val vhs: Float = 0f,
+    val motionBlur: Float = 0f,
     val filter: Filter,
     val lutPath: String?,
     val lutName: String?,
@@ -441,8 +470,9 @@ data class ClipAttributes(
 fun Clip.extractAttributes(): ClipAttributes = ClipAttributes(
     brightness, contrast, saturation, warmth, hue,
     exposure, whites, blacks, vibrance, tint, gamma, grain, colorFade,
+    redGain, greenGain, blueGain, shadowTintWarmth, highlightTintWarmth,
     blur, sharpen, glow, vignette, shadows, highlights,
-    chromaticAberration, pixelation, glitch, lightLeak, posterize,
+    chromaticAberration, pixelation, glitch, lightLeak, posterize, vhs, motionBlur,
     filter, lutPath, lutName, lutIntensity
 )
 
@@ -450,10 +480,14 @@ fun Clip.applyAttributes(a: ClipAttributes): Clip = copy(
     brightness = a.brightness, contrast = a.contrast, saturation = a.saturation,
     warmth = a.warmth, hue = a.hue, exposure = a.exposure, whites = a.whites,
     blacks = a.blacks, vibrance = a.vibrance, tint = a.tint, gamma = a.gamma,
-    grain = a.grain, colorFade = a.colorFade, blur = a.blur, sharpen = a.sharpen,
+    grain = a.grain, colorFade = a.colorFade,
+    redGain = a.redGain, greenGain = a.greenGain, blueGain = a.blueGain,
+    shadowTintWarmth = a.shadowTintWarmth, highlightTintWarmth = a.highlightTintWarmth,
+    blur = a.blur, sharpen = a.sharpen,
     glow = a.glow, vignette = a.vignette, shadows = a.shadows, highlights = a.highlights,
     chromaticAberration = a.chromaticAberration, pixelation = a.pixelation,
     glitch = a.glitch, lightLeak = a.lightLeak, posterize = a.posterize,
+    vhs = a.vhs, motionBlur = a.motionBlur,
     filter = a.filter, lutPath = a.lutPath, lutName = a.lutName, lutIntensity = a.lutIntensity
 )
 
@@ -529,14 +563,15 @@ private fun keyframesFromJson(arr: JSONArray?): List<Keyframe> {
 }
 
 fun TimelineMarker.toJson(): JSONObject = JSONObject().apply {
-    put("id", id); put("t", timeMs); put("lbl", label); put("col", color)
+    put("id", id); put("t", timeMs); put("lbl", label); put("col", color); put("beat", isBeat)
 }
 
 fun markerFromJson(o: JSONObject): TimelineMarker = TimelineMarker(
     id = o.getLong("id"),
     timeMs = o.optLong("t", 0L),
     label = o.optString("lbl", "Marker"),
-    color = o.optInt("col", 0xFFFFB84D.toInt())
+    color = o.optInt("col", 0xFFFFB84D.toInt()),
+    isBeat = o.optBoolean("beat", false)
 )
 
 fun Clip.toJson(): JSONObject = JSONObject().apply {
@@ -550,10 +585,13 @@ fun Clip.toJson(): JSONObject = JSONObject().apply {
     put("exp", exposure.toDouble()); put("wh", whites.toDouble()); put("bl", blacks.toDouble())
     put("vib", vibrance.toDouble()); put("tint", tint.toDouble()); put("gam", gamma.toDouble())
     put("grain", grain.toDouble()); put("cfade", colorFade.toDouble())
+    put("rg", redGain.toDouble()); put("gg", greenGain.toDouble()); put("bg", blueGain.toDouble())
+    put("st", shadowTintWarmth.toDouble()); put("ht", highlightTintWarmth.toDouble())
     put("blur", blur.toDouble()); put("sharp", sharpen.toDouble()); put("glow", glow.toDouble())
     put("vig", vignette.toDouble()); put("shd", shadows.toDouble()); put("hl", highlights.toDouble())
     put("chrom", chromaticAberration.toDouble()); put("pix", pixelation.toDouble())
     put("glt", glitch.toDouble()); put("leak", lightLeak.toDouble()); put("post", posterize.toDouble())
+    put("vhs", vhs.toDouble()); put("mblur", motionBlur.toDouble())
     put("ckOn", chromaKeyEnabled); put("ckCol", chromaKeyColor); put("ckTol", chromaKeyTolerance.toDouble())
     put("mask", maskShape.name); put("maskF", maskFeather.toDouble())
     put("maskInv", maskInverted); put("maskExp", maskExpansion.toDouble())
@@ -564,6 +602,7 @@ fun Clip.toJson(): JSONObject = JSONObject().apply {
     put("trType", transitionType.name); put("trMs", transitionMs)
     if (groupId != null) put("grp", groupId)
     put("rev", reversed)
+    if (originalUriBeforeReverse != null) put("origRevUri", originalUriBeforeReverse)
     put("kf", keyframesToJson(keyframes))
     put("layers", JSONArray().apply {
         layers.forEach { l ->
@@ -578,6 +617,10 @@ fun Clip.toJson(): JSONObject = JSONObject().apply {
                 put("ls", l.letterSpacing.toDouble()); put("lns", l.lineSpacing.toDouble())
                 put("align", l.alignment); put("rot", l.rotation.toDouble())
                 if (l.gradientEndColor != null) put("gradCol", l.gradientEndColor)
+                if (l.customFontPath != null) put("cfPath", l.customFontPath)
+                if (l.customFontName != null) put("cfName", l.customFontName)
+                put("glow", l.glowEnabled)
+                if (l.keyframes.isNotEmpty()) put("kf", keyframesToJson(l.keyframes))
                 if (l.words.isNotEmpty()) {
                     put("words", JSONArray().apply {
                         l.words.forEach { w ->
@@ -621,7 +664,11 @@ fun clipFromJson(o: JSONObject): Clip {
             lineSpacing = l.optDouble("lns", 1.15).toFloat(),
             alignment = l.optInt("align", 1),
             rotation = l.optDouble("rot", 0.0).toFloat(),
-            gradientEndColor = if (l.has("gradCol")) l.optInt("gradCol") else null
+            gradientEndColor = if (l.has("gradCol")) l.optInt("gradCol") else null,
+            customFontPath = l.optString("cfPath", "").ifBlank { null },
+            customFontName = l.optString("cfName", "").ifBlank { null },
+            glowEnabled = l.optBoolean("glow", false),
+            keyframes = keyframesFromJson(l.optJSONArray("kf"))
         )
     }
     return Clip(
@@ -645,6 +692,11 @@ fun clipFromJson(o: JSONObject): Clip {
         gamma = o.optDouble("gam", 1.0).toFloat(),
         grain = o.optDouble("grain", 0.0).toFloat(),
         colorFade = o.optDouble("cfade", 0.0).toFloat(),
+        redGain = o.optDouble("rg", 1.0).toFloat(),
+        greenGain = o.optDouble("gg", 1.0).toFloat(),
+        blueGain = o.optDouble("bg", 1.0).toFloat(),
+        shadowTintWarmth = o.optDouble("st", 0.0).toFloat(),
+        highlightTintWarmth = o.optDouble("ht", 0.0).toFloat(),
         blur = o.optDouble("blur", 0.0).toFloat(),
         sharpen = o.optDouble("sharp", 0.0).toFloat(),
         glow = o.optDouble("glow", 0.0).toFloat(),
@@ -656,6 +708,8 @@ fun clipFromJson(o: JSONObject): Clip {
         glitch = o.optDouble("glt", 0.0).toFloat(),
         lightLeak = o.optDouble("leak", 0.0).toFloat(),
         posterize = o.optDouble("post", 0.0).toFloat(),
+        vhs = o.optDouble("vhs", 0.0).toFloat(),
+        motionBlur = o.optDouble("mblur", 0.0).toFloat(),
         chromaKeyEnabled = o.optBoolean("ckOn", false),
         chromaKeyColor = o.optInt("ckCol", 0xFF00FF00.toInt()),
         chromaKeyTolerance = o.optDouble("ckTol", 0.35).toFloat(),
@@ -673,6 +727,7 @@ fun clipFromJson(o: JSONObject): Clip {
         transitionMs = o.optLong("trMs", 0L),
         groupId = if (o.has("grp")) o.optLong("grp") else null,
         reversed = o.optBoolean("rev", false),
+        originalUriBeforeReverse = o.optString("origRevUri", "").ifBlank { null },
         layers = layers,
         keyframes = keyframesFromJson(o.optJSONArray("kf"))
     )
@@ -722,6 +777,7 @@ fun AudioTrack.toJson(): JSONObject = JSONObject().apply {
     put("muted", muted); put("solo", solo)
     put("pitch", pitch.toDouble()); put("spd", speed.toDouble())
     put("pan", pan.toDouble()); put("echo", echoAmount.toDouble()); put("delay", delayMs)
+    put("comp", compressorAmount.toDouble()); put("revb", reverbAmount.toDouble())
     if (volumePoints.isNotEmpty()) {
         put("vpts", JSONArray().apply {
             volumePoints.forEach { vp ->
@@ -752,6 +808,8 @@ fun audioFromJson(o: JSONObject): AudioTrack {
         muted = o.optBoolean("muted", false), solo = o.optBoolean("solo", false),
         pitch = o.optDouble("pitch", 1.0).toFloat(), speed = o.optDouble("spd", 1.0).toFloat(),
         pan = o.optDouble("pan", 0.0).toFloat(), echoAmount = o.optDouble("echo", 0.0).toFloat(),
-        delayMs = o.optLong("delay", 0L)
+        delayMs = o.optLong("delay", 0L),
+        compressorAmount = o.optDouble("comp", 0.0).toFloat(),
+        reverbAmount = o.optDouble("revb", 0.0).toFloat()
     )
 }
