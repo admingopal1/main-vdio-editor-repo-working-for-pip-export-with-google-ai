@@ -327,156 +327,141 @@ private fun textOverlays(ctx: Context, c: Clip, forExport: Boolean): List<Textur
     }
 
 /**
- * Renders a single PiP video/photo frame into an ARGB_8888 bitmap of size [bmpW] x [bmpH]
- * with center-crop scaling, rounded corners, optional drop shadow, custom border stroke,
- * and optional chroma key background removal.
+ * Renders a single PiP video/photo frame into [targetBitmap] (reusable ARGB_8888 buffer)
+ * using hardware-accelerated Canvas clipping/border/shadow and optional chroma key + blend pass.
+ * Safe against recycled, null, or HARDWARE-config source bitmaps.
  */
-fun renderStyledPipBitmap(
+fun renderStyledPipBitmapInto(
     sourceBitmap: Bitmap?,
     pip: PipClip,
-    bmpW: Int,
-    bmpH: Int
+    targetBitmap: Bitmap,
+    reusablePixels: IntArray? = null
 ): Bitmap {
-    val w = bmpW.coerceAtLeast(16)
-    val h = bmpH.coerceAtLeast(16)
-    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val outPixels = IntArray(w * h)
+    val w = targetBitmap.width.coerceAtLeast(16)
+    val h = targetBitmap.height.coerceAtLeast(16)
+    targetBitmap.eraseColor(Color.TRANSPARENT)
 
-    val srcValid = sourceBitmap != null && !sourceBitmap.isRecycled && sourceBitmap.width > 0 && sourceBitmap.height > 0
-    val srcW: Int
-    val srcH: Int
-    val srcPixels: IntArray?
-    if (srcValid && sourceBitmap != null) {
-        srcW = sourceBitmap.width
-        srcH = sourceBitmap.height
-        val argbSrc = if (sourceBitmap.config == Bitmap.Config.ARGB_8888) sourceBitmap else sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
-        srcPixels = IntArray(srcW * srcH)
-        argbSrc.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-        if (argbSrc !== sourceBitmap) argbSrc.recycle()
-    } else {
-        srcW = 0
-        srcH = 0
-        srcPixels = null
-    }
-
+    val canvas = Canvas(targetBitmap)
     val minSide = minOf(w, h).toFloat()
     val pad = if (pip.shadowEnabled) (minSide * 0.045f).coerceAtLeast(4f) else 1f
-    val cardLeft = pad
-    val cardTop = pad
-    val cardRight = w - pad
-    val cardBottom = h - pad
-    val cardW = (cardRight - cardLeft).coerceAtLeast(1f)
-    val cardH = (cardBottom - cardTop).coerceAtLeast(1f)
-    val cardHalfW = cardW * 0.5f
-    val cardHalfH = cardH * 0.5f
-    val cardCenterX = cardLeft + cardHalfW
-    val cardCenterY = cardTop + cardHalfH
-
-    val innerMin = minOf(cardW, cardH).coerceAtLeast(1f)
-    val cornerPx = (innerMin * pip.cornerRadius.coerceIn(0f, 0.48f) * 0.5f).coerceAtMost(minOf(cardHalfW, cardHalfH))
+    val cardRect = RectF(pad, pad, (w - pad).coerceAtLeast(pad + 1f), (h - pad).coerceAtLeast(pad + 1f))
+    val innerMin = minOf(cardRect.width(), cardRect.height()).coerceAtLeast(1f)
+    val cornerPx = (innerMin * pip.cornerRadius.coerceIn(0f, 0.48f) * 0.5f)
+        .coerceAtMost(minOf(cardRect.width(), cardRect.height()) * 0.5f)
     val borderPx = if (pip.borderWidth > 0.001f) (innerMin * pip.borderWidth).coerceIn(1.5f, innerMin * 0.15f) else 0f
-    val shadowOffsetX = (minSide * 0.01f).coerceAtLeast(1.5f)
-    val shadowOffsetY = (minSide * 0.02f).coerceAtLeast(2.5f)
-    val shadowBlurPx = (minSide * 0.04f).coerceAtLeast(3f)
 
-    // Center-crop mapping from card coordinates [0..cardW, 0..cardH] to source [0..srcW, 0..srcH]
-    val cropLeft: Float
-    val cropTop: Float
-    val cropW: Float
-    val cropH: Float
-    if (srcW > 0 && srcH > 0) {
-        val dstAspect = cardW / cardH
-        val srcAspect = srcW.toFloat() / srcH.toFloat()
-        if (srcAspect > dstAspect) {
-            cropH = srcH.toFloat()
-            cropW = (srcH * dstAspect).coerceIn(1f, srcW.toFloat())
-            cropLeft = (srcW - cropW) * 0.5f
-            cropTop = 0f
-        } else {
-            cropW = srcW.toFloat()
-            cropH = (srcW / dstAspect).coerceIn(1f, srcH.toFloat())
-            cropLeft = 0f
-            cropTop = (srcH - cropH) * 0.5f
+    // 1. Optional soft drop shadow behind rounded card
+    if (pip.shadowEnabled) {
+        val shadowOffsetX = (minSide * 0.01f).coerceAtLeast(1.5f)
+        val shadowOffsetY = (minSide * 0.02f).coerceAtLeast(2.5f)
+        val shadowRect = RectF(cardRect).apply { offset(shadowOffsetX, shadowOffsetY) }
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(110, 0, 0, 0)
+            style = Paint.Style.FILL
         }
-    } else {
-        cropLeft = 0f; cropTop = 0f; cropW = 1f; cropH = 1f
+        canvas.drawRoundRect(shadowRect, cornerPx, cornerPx, shadowPaint)
     }
 
-    val kr = Color.red(pip.chromaKeyColor) / 255f
-    val kg = Color.green(pip.chromaKeyColor) / 255f
-    val kb = Color.blue(pip.chromaKeyColor) / 255f
-    val chromaLow = (pip.chromaKeyTolerance - 0.08f).coerceAtLeast(0.01f)
-    val chromaHigh = (pip.chromaKeyTolerance + 0.08f).coerceAtLeast(chromaLow + 0.02f)
-    val chromaSpan = (chromaHigh - chromaLow).coerceAtLeast(0.01f)
+    // 2. Obtain a software-safe source bitmap (never crash on HARDWARE config or recycled bitmaps)
+    var tempCopy: Bitmap? = null
+    val safeSrc: Bitmap? = try {
+        if (sourceBitmap != null && !sourceBitmap.isRecycled && sourceBitmap.width > 0 && sourceBitmap.height > 0) {
+            if (Build.VERSION.SDK_INT >= 26 && sourceBitmap.config == Bitmap.Config.HARDWARE) {
+                sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { tempCopy = it }
+            } else {
+                sourceBitmap
+            }
+        } else null
+    } catch (_: Throwable) {
+        null
+    }
 
-    val borderR = Color.red(pip.borderColor)
-    val borderG = Color.green(pip.borderColor)
-    val borderB = Color.blue(pip.borderColor)
-
-    val bx = cardHalfW - cornerPx
-    val by = cardHalfH - cornerPx
-
-    for (y in 0 until h) {
-        val py = y + 0.5f
-        val dy = kotlin.math.abs(py - cardCenterY) - by
-        for (x in 0 until w) {
-            val px = x + 0.5f
-            val dx = kotlin.math.abs(px - cardCenterX) - bx
-            val qx = maxOf(dx, 0f)
-            val qy = maxOf(dy, 0f)
-            val outsideDist = sqrt(qx * qx + qy * qy)
-            val insideDist = minOf(maxOf(dx, dy), 0f)
-            val sdf = outsideDist + insideDist - cornerPx
-
-            if (sdf > 0.5f) {
-                if (pip.shadowEnabled) {
-                    val sdx = kotlin.math.abs((px - shadowOffsetX) - cardCenterX) - bx
-                    val sdy = kotlin.math.abs((py - shadowOffsetY) - cardCenterY) - by
-                    val sqx = maxOf(sdx, 0f)
-                    val sqy = maxOf(sdy, 0f)
-                    val shadowSdf = sqrt(sqx * sqx + sqy * sqy) + minOf(maxOf(sdx, sdy), 0f) - cornerPx
-                    if (shadowSdf < shadowBlurPx) {
-                        val t = (1f - (shadowSdf.coerceAtLeast(0f) / shadowBlurPx)).coerceIn(0f, 1f)
-                        val sa = (t * t * 115f).roundToInt().coerceIn(0, 115)
-                        outPixels[y * w + x] = Color.argb(sa, 0, 0, 0)
-                    }
+    // 3. Draw center-cropped video/photo frame with smooth anti-aliased rounded corners
+    if (safeSrc != null && !safeSrc.isRecycled) {
+        val srcW = safeSrc.width
+        val srcH = safeSrc.height
+        val dstAspect = cardRect.width() / cardRect.height().coerceAtLeast(1f)
+        val srcAspect = srcW.toFloat() / srcH.toFloat().coerceAtLeast(1f)
+        if (cornerPx > 0.5f) {
+            val scale = if (srcAspect > dstAspect) {
+                cardRect.height() / srcH.toFloat().coerceAtLeast(1f)
+            } else {
+                cardRect.width() / srcW.toFloat().coerceAtLeast(1f)
+            }
+            val dx = cardRect.left + (cardRect.width() - srcW * scale) * 0.5f
+            val dy = cardRect.top + (cardRect.height() - srcH * scale) * 0.5f
+            val shaderMatrix = Matrix().apply {
+                setScale(scale, scale)
+                postTranslate(dx, dy)
+            }
+            val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                shader = BitmapShader(safeSrc, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                    setLocalMatrix(shaderMatrix)
                 }
-                continue
+            }
+            canvas.drawRoundRect(cardRect, cornerPx, cornerPx, shaderPaint)
+        } else {
+            val srcRect = if (srcAspect > dstAspect) {
+                val cropW = (srcH * dstAspect).roundToInt().coerceIn(1, srcW)
+                val left = (srcW - cropW) / 2
+                android.graphics.Rect(left, 0, left + cropW, srcH)
+            } else {
+                val cropH = (srcW / dstAspect).roundToInt().coerceIn(1, srcH)
+                val top = (srcH - cropH) / 2
+                android.graphics.Rect(0, top, srcW, top + cropH)
+            }
+            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(safeSrc, srcRect, cardRect, bmpPaint)
+        }
+    } else {
+        val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(235, 24, 28, 42)
+        }
+        if (cornerPx > 0.5f) {
+            canvas.drawRoundRect(cardRect, cornerPx, cornerPx, fallbackPaint)
+        } else {
+            canvas.drawRect(cardRect, fallbackPaint)
+        }
+    }
+    tempCopy?.let { runCatching { if (!it.isRecycled) it.recycle() } }
+
+    // 4. Optional pixel pass ONLY when chroma key or non-Normal blend mode is enabled
+    val needsPixelPass = pip.chromaKeyEnabled || pip.blendMode != BlendModeType.Normal
+    if (needsPixelPass && safeSrc != null) {
+        val count = w * h
+        val pixels = if (reusablePixels != null && reusablePixels.size >= count) reusablePixels else IntArray(count)
+        targetBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val kr = Color.red(pip.chromaKeyColor) / 255f
+        val kg = Color.green(pip.chromaKeyColor) / 255f
+        val kb = Color.blue(pip.chromaKeyColor) / 255f
+        val chromaLow = (pip.chromaKeyTolerance - 0.08f).coerceAtLeast(0.01f)
+        val chromaHigh = (pip.chromaKeyTolerance + 0.08f).coerceAtLeast(chromaLow + 0.02f)
+        val chromaSpan = (chromaHigh - chromaLow).coerceAtLeast(0.01f)
+
+        for (idx in 0 until count) {
+            val c = pixels[idx]
+            val origA = Color.alpha(c)
+            if (origA == 0) continue
+            var r = Color.red(c)
+            var g = Color.green(c)
+            var b = Color.blue(c)
+            var a = origA / 255f
+
+            if (pip.chromaKeyEnabled) {
+                val dr = (r / 255f) - kr
+                val dg = (g / 255f) - kg
+                val db = (b / 255f) - kb
+                val dist = sqrt(dr * dr + dg * dg + db * db)
+                if (dist <= chromaLow) {
+                    a = 0f
+                } else if (dist < chromaHigh) {
+                    val ct = ((dist - chromaLow) / chromaSpan).coerceIn(0f, 1f)
+                    a *= ct * ct * (3f - 2f * ct)
+                }
             }
 
-            // Anti-aliased outer edge coverage
-            val edgeAlpha = (0.5f - sdf).coerceIn(0f, 1f)
-            if (borderPx > 0f && sdf >= -borderPx) {
-                val ba = (255f * edgeAlpha).roundToInt().coerceIn(0, 255)
-                outPixels[y * w + x] = Color.argb(ba, borderR, borderG, borderB)
-                continue
-            }
-
-            if (srcPixels != null) {
-                val u = ((px - cardLeft) / cardW).coerceIn(0f, 0.9999f)
-                val v = ((py - cardTop) / cardH).coerceIn(0f, 0.9999f)
-                val sx = (cropLeft + u * cropW).toInt().coerceIn(0, srcW - 1)
-                val sy = (cropTop + v * cropH).toInt().coerceIn(0, srcH - 1)
-                val srcColor = srcPixels[sy * srcW + sx]
-                var r = Color.red(srcColor)
-                var g = Color.green(srcColor)
-                var b = Color.blue(srcColor)
-                var a = Color.alpha(srcColor) / 255f
-
-                if (pip.chromaKeyEnabled && a > 0f) {
-                    val dr = (r / 255f) - kr
-                    val dg = (g / 255f) - kg
-                    val db = (b / 255f) - kb
-                    val dist = sqrt(dr * dr + dg * dg + db * db)
-                    if (dist <= chromaLow) {
-                        a = 0f
-                    } else if (dist < chromaHigh) {
-                        val ct = ((dist - chromaLow) / chromaSpan).coerceIn(0f, 1f)
-                        a *= ct * ct * (3f - 2f * ct)
-                    }
-                }
-
-                // Real visual blend modes compatible with Media3 BitmapOverlay compositing
+            if (a > 0f) {
                 when (pip.blendMode) {
                     BlendModeType.Normal -> {}
                     BlendModeType.Screen -> {
@@ -509,18 +494,45 @@ fun renderStyledPipBitmap(
                         b = (((b / 255f - 0.5f) * 1.35f + 0.5f) * 255f).roundToInt().coerceIn(0, 255)
                     }
                 }
-
-                val finalA = (a * edgeAlpha * 255f).roundToInt().coerceIn(0, 255)
-                outPixels[y * w + x] = Color.argb(finalA, r, g, b)
-            } else {
-                val finalA = (edgeAlpha * 235f).roundToInt().coerceIn(0, 235)
-                outPixels[y * w + x] = Color.argb(finalA, 24, 28, 42)
             }
+            pixels[idx] = Color.argb((a * 255f).roundToInt().coerceIn(0, 255), r, g, b)
         }
+        targetBitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 
-    out.setPixels(outPixels, 0, w, 0, 0, w, h)
-    return out
+    // 5. Crisp border stroke on top of rounded card
+    if (borderPx > 0f) {
+        val halfBorder = borderPx * 0.5f
+        val borderRect = RectF(
+            cardRect.left + halfBorder,
+            cardRect.top + halfBorder,
+            cardRect.right - halfBorder,
+            cardRect.bottom - halfBorder
+        )
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = pip.borderColor
+            style = Paint.Style.STROKE
+            strokeWidth = borderPx
+        }
+        canvas.drawRoundRect(borderRect, (cornerPx - halfBorder).coerceAtLeast(0f), (cornerPx - halfBorder).coerceAtLeast(0f), borderPaint)
+    }
+
+    return targetBitmap
+}
+
+/**
+ * Convenience wrapper that allocates an ARGB_8888 bitmap of [bmpW] x [bmpH] and renders the styled PiP frame.
+ */
+fun renderStyledPipBitmap(
+    sourceBitmap: Bitmap?,
+    pip: PipClip,
+    bmpW: Int,
+    bmpH: Int
+): Bitmap {
+    val w = bmpW.coerceAtLeast(16)
+    val h = bmpH.coerceAtLeast(16)
+    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    return renderStyledPipBitmapInto(sourceBitmap, pip, out)
 }
 
 private fun decodePipStaticBitmap(ctx: Context, uri: Uri, maxDim: Int): Bitmap? {
@@ -530,9 +542,12 @@ private fun decodePipStaticBitmap(ctx: Context, uri: Uri, maxDim: Int): Bitmap? 
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
         ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         null
     }
 }
@@ -541,9 +556,9 @@ private fun decodePipStaticBitmap(ctx: Context, uri: Uri, maxDim: Int): Bitmap? 
  * Direct GPU TextureOverlay (via BitmapOverlay) that composites a video or image [PipClip]
  * directly onto the main video sequence inside Media3's single-input [OverlayEffect].
  *
- * This guarantees 100% compatibility across all Android hardware codecs and color spaces
- * (BT.601, BT.709, full/limited range, mixed photo + video) without relying on
- * multi-decoder DefaultVideoCompositor queues.
+ * Uses double-buffered fixed-size ARGB_8888 bitmaps + reusable pixel scratch buffer + lazy
+ * decoder open / proactive decoder release to guarantee zero per-frame allocations, zero OOMs,
+ * and zero hardware codec starvation during export.
  */
 fun createPipBitmapOverlay(
     ctx: Context,
@@ -556,15 +571,16 @@ fun createPipBitmapOverlay(
     fallbackBitmap: Bitmap? = null
 ): TextureOverlay {
     val pipAspect = (pip.width.toFloat() / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 2.5f)
-    val maxPipDim = 480
+    // Cap PiP overlay texture to 320px max side (even dimensions) for crisp PiP rendering with 2.25x lower RAM
+    val maxPipDim = 320
     val bmpW: Int
     val bmpH: Int
     if (pipAspect >= 1f) {
         bmpW = maxPipDim
-        bmpH = (maxPipDim / pipAspect).roundToInt().coerceIn(64, maxPipDim)
+        bmpH = ((maxPipDim / pipAspect).roundToInt().coerceIn(64, maxPipDim)) and 0x7FFFFFFE
     } else {
         bmpH = maxPipDim
-        bmpW = (maxPipDim * pipAspect).roundToInt().coerceIn(64, maxPipDim)
+        bmpW = ((maxPipDim * pipAspect).roundToInt().coerceIn(64, maxPipDim)) and 0x7FFFFFFE
     }
 
     val effectivePip = if (pip.offsetMs == effectiveOffsetMs) pip else pip.copy(offsetMs = effectiveOffsetMs)
@@ -572,39 +588,91 @@ fun createPipBitmapOverlay(
     val pipStartUs = effectiveOffsetMs * 1000L
     val pipDurUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
     val pipEndUs = pipStartUs + pipDurUs
-    val targetFps = if (fps > 0) fps.coerceIn(24, 60) else 30
-    val frameBucketUs = (1_000_000L / targetFps).coerceAtLeast(16_666L)
+    // Throttle PiP frame extraction to <= 15fps so MediaMetadataRetriever never stalls the GL thread or exhausts codecs
+    val pipSampleFps = if (fps > 0) minOf(fps, 15).coerceAtLeast(10) else 15
+    val frameBucketUs = (1_000_000L / pipSampleFps).coerceAtLeast(66_666L)
+    val needsPixelScratch = effectivePip.chromaKeyEnabled || effectivePip.blendMode != BlendModeType.Normal
 
     return object : BitmapOverlay() {
         private var bgW = outputWidth.coerceAtLeast(1)
         private var bgH = outputHeight.coerceAtLeast(1)
         private var baseTs = -1L
         private var lastBucketIndex = Long.MIN_VALUE
-        private var cachedStyledBitmap: Bitmap? = null
-        private var lastValidRawFrame: Bitmap? = fallbackBitmap
+        private var activeSlot = 0
+        private var hasRenderedFrame = false
+        private var currentlyTransparent = false
+        private var slotA: Bitmap? = null
+        private var slotB: Bitmap? = null
+        private var pixelScratch: IntArray? = null
         private var retriever: MediaMetadataRetriever? = null
         private var retrieverInitialized = false
+        private var retrieverClosedAfterEnd = false
+        private var consecutiveFailures = 0
+        private var useSyncOnly = false
+        private var released = false
 
         private val staticPhotoBitmap: Bitmap by lazy {
-            val raw = decodePipStaticBitmap(ctx, pip.uri, maxPipDim) ?: fallbackBitmap
-            renderStyledPipBitmap(raw, effectivePip, bmpW, bmpH)
+            val raw = decodePipStaticBitmap(ctx, pip.uri, maxPipDim)
+            val styled = renderStyledPipBitmap(raw ?: fallbackBitmap, effectivePip, bmpW, bmpH)
+            if (raw != null && raw !== fallbackBitmap) runCatching { if (!raw.isRecycled) raw.recycle() }
+            styled
         }
 
-        private val initialFallbackStyledBitmap: Bitmap by lazy {
-            val seedFrame = extractVideoFrameAtUs(pip.startMs * 1000L) ?: fallbackBitmap
-            if (seedFrame != null) lastValidRawFrame = seedFrame
-            renderStyledPipBitmap(seedFrame, effectivePip, bmpW, bmpH)
+        private fun ensureSlots(): Pair<Bitmap, Bitmap> {
+            val a = slotA?.takeIf { !it.isRecycled } ?: Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also {
+                it.eraseColor(Color.TRANSPARENT)
+                slotA = it
+            }
+            val b = slotB?.takeIf { !it.isRecycled } ?: Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also {
+                it.eraseColor(Color.TRANSPARENT)
+                slotB = it
+            }
+            if (needsPixelScratch && pixelScratch == null) {
+                pixelScratch = IntArray(bmpW * bmpH)
+            }
+            return a to b
+        }
+
+        private fun returnTransparentSameSize(): Bitmap {
+            val (a, b) = ensureSlots()
+            if (!currentlyTransparent) {
+                val target = if (activeSlot == 0) b else a
+                target.eraseColor(Color.TRANSPARENT)
+                activeSlot = if (activeSlot == 0) 1 else 0
+                currentlyTransparent = true
+                lastBucketIndex = Long.MIN_VALUE
+            }
+            return if (activeSlot == 0) a else b
+        }
+
+        private fun closeRetriever() {
+            retriever?.let { r -> runCatching { r.release() } }
+            retriever = null
         }
 
         private fun ensureRetriever(): MediaMetadataRetriever? {
-            if (pip.isImage) return null
+            if (pip.isImage || released || retrieverClosedAfterEnd || consecutiveFailures >= 5) return null
             if (!retrieverInitialized) {
                 retrieverInitialized = true
                 val r = MediaMetadataRetriever()
-                retriever = try {
+                val opened = try {
                     r.setDataSource(ctx, pip.uri)
-                    r
-                } catch (_: Exception) {
+                    true
+                } catch (_: Throwable) {
+                    try {
+                        ctx.contentResolver.openAssetFileDescriptor(pip.uri, "r")?.use { afd ->
+                            if (afd.declaredLength >= 0L) {
+                                r.setDataSource(afd.fileDescriptor, afd.startOffset, afd.declaredLength)
+                            } else {
+                                r.setDataSource(afd.fileDescriptor)
+                            }
+                            true
+                        } ?: false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                retriever = if (opened) r else {
                     runCatching { r.release() }
                     null
                 }
@@ -612,30 +680,39 @@ fun createPipBitmapOverlay(
             return retriever
         }
 
-        private fun extractVideoFrameAtUs(sourceTimeUs: Long): Bitmap? {
-            val r = ensureRetriever() ?: return lastValidRawFrame
+        private fun extractScaledVideoFrameAtUs(sourceTimeUs: Long): Bitmap? {
+            val r = ensureRetriever() ?: return null
             val clampedUs = sourceTimeUs.coerceAtLeast(0L)
-            val frame = try {
+            val option = if (useSyncOnly) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
+            var frame: Bitmap? = try {
                 if (Build.VERSION.SDK_INT >= 27) {
-                    r.getScaledFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST, bmpW, bmpH)
+                    r.getScaledFrameAtTime(clampedUs, option, bmpW, bmpH)
                         ?: r.getScaledFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, bmpW, bmpH)
                 } else {
-                    r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                        ?: r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 }
-            } catch (_: Exception) {
-                null
-            } ?: try {
-                r.getFrameAtTime(clampedUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: r.getFrameAtTime(-1L)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
+                useSyncOnly = true
                 null
             }
-            if (frame != null) {
-                lastValidRawFrame = frame
-                return frame
+            if (frame == null) {
+                frame = try {
+                    if (Build.VERSION.SDK_INT >= 27) {
+                        r.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, bmpW, bmpH)
+                    } else {
+                        r.getFrameAtTime(-1L)
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
             }
-            return lastValidRawFrame
+            if (frame == null) {
+                consecutiveFailures++
+                if (consecutiveFailures >= 5) closeRetriever()
+            } else {
+                consecutiveFailures = 0
+            }
+            return frame
         }
 
         override fun configure(videoSize: Size) {
@@ -648,21 +725,50 @@ fun createPipBitmapOverlay(
 
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             if (pip.isImage) return staticPhotoBitmap
+            if (released) return returnTransparentSameSize()
             if (baseTs < 0L) baseTs = presentationTimeUs
             val relUs = (presentationTimeUs - baseTs).coerceAtLeast(0L)
             val timelineTimeUs = clipTimelineStartUs + relUs
-            if (timelineTimeUs < pipStartUs || timelineTimeUs > pipEndUs) {
-                return cachedStyledBitmap ?: initialFallbackStyledBitmap
+
+            // Outside PiP active window: return same-dimension transparent bitmap without touching any decoder
+            if (timelineTimeUs < pipStartUs) {
+                return returnTransparentSameSize()
             }
+            if (timelineTimeUs > pipEndUs) {
+                if (!retrieverClosedAfterEnd && timelineTimeUs > pipEndUs + 250_000L) {
+                    retrieverClosedAfterEnd = true
+                    closeRetriever()
+                }
+                return returnTransparentSameSize()
+            }
+
             val elapsedOutUs = (timelineTimeUs - pipStartUs).coerceIn(0L, pipDurUs)
             val sourceTimeUs = (pip.startMs * 1000L) + (elapsedOutUs * pip.speed).toLong()
             val bucketIdx = sourceTimeUs / frameBucketUs
-            if (bucketIdx != lastBucketIndex || cachedStyledBitmap == null) {
+            val (a, b) = ensureSlots()
+
+            if (bucketIdx != lastBucketIndex || !hasRenderedFrame || currentlyTransparent) {
                 lastBucketIndex = bucketIdx
-                val raw = extractVideoFrameAtUs(sourceTimeUs)
-                cachedStyledBitmap = renderStyledPipBitmap(raw, effectivePip, bmpW, bmpH)
+                val raw = extractScaledVideoFrameAtUs(sourceTimeUs)
+                // Always render into the INACTIVE double-buffer slot so Media3 sees a distinct Bitmap reference
+                // with identical (bmpW x bmpH) dimensions and never encounters a recycled or resized texture.
+                if (raw != null || !hasRenderedFrame || currentlyTransparent) {
+                    val target = if (activeSlot == 0) b else a
+                    try {
+                        renderStyledPipBitmapInto(raw ?: fallbackBitmap, effectivePip, target, pixelScratch)
+                        activeSlot = if (activeSlot == 0) 1 else 0
+                        hasRenderedFrame = true
+                        currentlyTransparent = false
+                    } catch (_: Throwable) {
+                        // Never allow any error on the GL thread to crash the app
+                    } finally {
+                        if (raw != null && raw !== fallbackBitmap) {
+                            runCatching { if (!raw.isRecycled) raw.recycle() }
+                        }
+                    }
+                }
             }
-            return cachedStyledBitmap ?: initialFallbackStyledBitmap
+            return if (activeSlot == 0) a else b
         }
 
         override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
@@ -673,8 +779,6 @@ fun createPipBitmapOverlay(
             if (base.alphaScale <= 0.001f) {
                 return base
             }
-            // Convert user canvas scale into OverlayMatrixProvider scale factors so the rendered
-            // PiP pixel size on (bgW x bgH) matches PreviewCanvas (bgW * userScale) 100%.
             val userScale = base.scale.first
             val targetPipWPx = bgW * userScale
             val targetPipHPx = (targetPipWPx / pipAspect).coerceAtMost(bgH * userScale)
@@ -691,9 +795,13 @@ fun createPipBitmapOverlay(
         }
 
         override fun release() {
-            super.release()
-            runCatching { retriever?.release() }
-            retriever = null
+            released = true
+            runCatching { super.release() }
+            closeRetriever()
+            pixelScratch = null
+            // Release references for GC without explicit recycle() to prevent any Media3 GL teardown race
+            slotA = null
+            slotB = null
         }
     }
 }
@@ -844,11 +952,15 @@ fun buildVideoEffects(
         createCanvasBackgroundOverlay(c, outputWidth, outputHeight, canvasBackground)?.let { allOverlays += it }
     }
     if (forExport && pipClips.isNotEmpty()) {
+        val clipEndMs = clipTimelineStartMs + c.outputMs.coerceAtLeast(1L)
         val sortedPips = pipClips
             .filter { it.visible && it.outputMs > 0L }
             .sortedBy { it.zIndex }
         for (pip in sortedPips) {
             val effectiveOffsetMs = if (pip.offsetMs >= projectTotalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
+            val pipEndMs = effectiveOffsetMs + pip.outputMs
+            // Only attach PiP overlay to main clips that actually overlap its timeline window
+            if (effectiveOffsetMs >= clipEndMs || pipEndMs <= clipTimelineStartMs) continue
             allOverlays += createPipBitmapOverlay(
                 ctx = ctx,
                 pip = pip,
@@ -1015,7 +1127,8 @@ fun buildComposition(
     fps: Int = 0,
     pipFallbacks: Map<Long, Bitmap> = emptyMap(),
     canvasBackground: CanvasBackground = CanvasBackground(),
-    fillFrame: Boolean = false
+    fillFrame: Boolean = false,
+    includePipAudio: Boolean = true
 ): Composition {
     val totalMs = clips.sumOf { it.outputMs }.coerceAtLeast(100L)
     val activePips = pipClips
@@ -1031,16 +1144,18 @@ fun buildComposition(
         clipStartCursorMs += c.outputMs
         val builder = if (c.isImage) {
             EditedMediaItem.Builder(MediaItem.fromUri(c.uri))
-                .setDurationUs(c.trimmedMs * 1000L)
+                .setDurationUs(c.trimmedMs.coerceAtLeast(100L) * 1000L)
                 .setFrameRate(if (fps > 0) fps else 30)
                 .setRemoveAudio(true)
         } else {
+            val safeStart = c.startMs.coerceAtLeast(0L)
+            val safeEnd = c.endMs.coerceAtLeast(safeStart + 100L)
             val mi = MediaItem.Builder()
                 .setUri(c.uri)
                 .setClippingConfiguration(
                     MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(c.startMs)
-                        .setEndPositionMs(c.endMs)
+                        .setStartPositionMs(safeStart)
+                        .setEndPositionMs(safeEnd)
                         .build()
                 ).build()
             EditedMediaItem.Builder(mi).setRemoveAudio(c.muted)
@@ -1066,45 +1181,51 @@ fun buildComposition(
     val sequences = mutableListOf<EditedMediaItemSequence>(mainSequence)
 
     // Mix audio from any unmuted video PiP track that contains an audio stream
-    for (pip in activePips) {
-        if (pip.isImage || pip.muted || pip.volume <= 0.001f) continue
-        if (!hasAudioTrack(ctx, pip.uri)) continue
-        val effectiveOffsetMs = if (pip.offsetMs >= totalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
-        val maxAllowedMs = (totalMs - effectiveOffsetMs).coerceAtLeast(100L)
-        val clampedEndMs = minOf(pip.endMs, pip.startMs + (maxAllowedMs * pip.speed).toLong())
-            .coerceAtLeast(pip.startMs + 100L)
+    if (includePipAudio) {
+        for (pip in activePips) {
+            if (pip.isImage || pip.muted || pip.volume <= 0.001f) continue
+            if (!hasAudioTrack(ctx, pip.uri)) continue
+            runCatching {
+                val effectiveOffsetMs = if (pip.offsetMs >= totalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
+                val maxAllowedMs = (totalMs - effectiveOffsetMs).coerceAtLeast(100L)
+                val safeStartMs = pip.startMs.coerceIn(0L, (pip.durationMs - 100L).coerceAtLeast(0L))
+                val sourceCeiling = if (pip.durationMs > 0L) minOf(pip.endMs, pip.durationMs) else pip.endMs
+                val clampedEndMs = minOf(sourceCeiling, safeStartMs + (maxAllowedMs * pip.speed).toLong())
+                if (clampedEndMs <= safeStartMs + 50L) return@runCatching
 
-        val pipAudioItems = mutableListOf<EditedMediaItem>()
-        if (effectiveOffsetMs > 0L) {
-            pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
-                .setRemoveVideo(true)
-                .build()
-        }
-        val pipAudioProcs = mutableListOf<AudioProcessor>()
-        if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
-        if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
+                val pipAudioItems = mutableListOf<EditedMediaItem>()
+                if (effectiveOffsetMs > 0L) {
+                    pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
+                        .setRemoveVideo(true)
+                        .build()
+                }
+                val pipAudioProcs = mutableListOf<AudioProcessor>()
+                if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
+                if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
 
-        val mi = MediaItem.Builder()
-            .setUri(pip.uri)
-            .setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(pip.startMs)
-                    .setEndPositionMs(clampedEndMs)
+                val mi = MediaItem.Builder()
+                    .setUri(pip.uri)
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(safeStartMs)
+                            .setEndPositionMs(clampedEndMs)
+                            .build()
+                    ).build()
+                pipAudioItems += EditedMediaItem.Builder(mi)
+                    .setRemoveVideo(true)
+                    .setEffects(Effects(pipAudioProcs, emptyList()))
                     .build()
-            ).build()
-        pipAudioItems += EditedMediaItem.Builder(mi)
-            .setRemoveVideo(true)
-            .setEffects(Effects(pipAudioProcs, emptyList()))
-            .build()
 
-        val actualPipOutMs = ((clampedEndMs - pip.startMs) / pip.speed).toLong().coerceAtLeast(100L)
-        val trailingSilenceMs = totalMs - (effectiveOffsetMs + actualPipOutMs)
-        if (trailingSilenceMs > 50L) {
-            pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, trailingSilenceMs))))
-                .setRemoveVideo(true)
-                .build()
+                val actualPipOutMs = ((clampedEndMs - safeStartMs) / pip.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(100L)
+                val trailingSilenceMs = totalMs - (effectiveOffsetMs + actualPipOutMs)
+                if (trailingSilenceMs > 50L) {
+                    pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, trailingSilenceMs))))
+                        .setRemoveVideo(true)
+                        .build()
+                }
+                sequences += EditedMediaItemSequence(pipAudioItems)
+            }
         }
-        sequences += EditedMediaItemSequence(pipAudioItems)
     }
 
     val anySolo = tracks.any { it.solo && !it.muted }

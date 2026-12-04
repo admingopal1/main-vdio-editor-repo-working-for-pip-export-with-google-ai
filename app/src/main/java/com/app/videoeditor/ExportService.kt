@@ -22,13 +22,26 @@ class ExportService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel(this)
         val n = build(this, 0, getString(R.string.export_in_progress))
-        try {
+        val started = runCatching {
             if (Build.VERSION.SDK_INT >= 35) {
                 startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
             } else {
                 startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             }
-        } catch (_: Exception) {
+            true
+        }.getOrElse {
+            runCatching {
+                startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                true
+            }.getOrElse {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    startForeground(ID, n)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+        if (!started) {
             stopSelf()
         }
         return START_NOT_STICKY

@@ -2364,117 +2364,216 @@ class EditorViewModel @JvmOverloads constructor(
         return null
     }
 
+    private fun releasePreviewDecodersForExport() {
+        runCatching {
+            previewAll = false
+            previewKey = null
+            player.pause()
+            player.stop()
+            player.clearMediaItems()
+        }
+        runCatching {
+            pipPlayer.pause()
+            pipPlayer.stop()
+            pipPlayer.clearMediaItems()
+            pipPreviewKey = null
+        }
+        runCatching {
+            audioPreviewPlayer.pause()
+            audioPreviewPlayer.stop()
+            audioPreviewPlayer.clearMediaItems()
+            audioPreviewKey = null
+        }
+    }
+
+    private fun restorePreviewAfterExport() {
+        selected?.let { c ->
+            runCatching { applyPreview(c) }
+        }
+    }
+
+    private fun logExportDiagnostic(detail: String) {
+        runCatching {
+            val f = File(ctx.filesDir, "last_export_error.log")
+            f.writeText("${System.currentTimeMillis()}: $detail\n")
+        }
+    }
+
     fun startExport() {
         if (clips.isEmpty() || export is ExportState.Running) return
-        player.pause()
-        pipPlayer.pause()
-        audioPreviewPlayer.pause()
+        releasePreviewDecodersForExport()
         val clipsSnap = clips.toList()
         val pipsSnap = pipClips.toList()
         val tracksSnap = audioTracks.toList()
         val (w, h) = outputSize()
         val needBytes = (totalMs / 1000.0 * effectiveBitrateBps(w, h) / 8.0 * 2.2).toLong() + 30_000_000L
-        export = ExportState.Running(0f, "Checking media & encoder…")
+        export = ExportState.Running(0f, "Checking media & freeing decoders…")
         viewModelScope.launch {
             val problem = withContext(Dispatchers.IO) { preflight(clipsSnap, pipsSnap, tracksSnap, needBytes) }
-            if (problem != null) { export = ExportState.Failed(problem); return@launch }
-            runExport(useFallbackCodec = false)
+            if (problem != null) {
+                export = ExportState.Failed(problem)
+                restorePreviewAfterExport()
+                return@launch
+            }
+            runExport(useFallbackCodec = false, includePipAudio = true)
         }
     }
 
-    private fun runExport(useFallbackCodec: Boolean) {
+    private fun runExport(useFallbackCodec: Boolean, includePipAudio: Boolean) {
+        val clipsSnap = clips.toList()
+        val pipsSnap = pipClips.toList()
+        val tracksSnap = audioTracks.toList()
+        val thumbsSnap = pipThumbs.toMap()
+        val bgSnap = canvasBackground
+        val fillSnap = fill
+        val fpsSnap = fps
         val (w, h) = outputSize()
-        val layout = if (fill) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
-        val comp = buildComposition(
-            ctx = ctx,
-            clips = clips,
-            presentation = Presentation.createForWidthAndHeight(w, h, layout),
-            outputWidth = w,
-            outputHeight = h,
-            tracks = audioTracks,
-            pipClips = pipClips,
-            fps = fps,
-            pipFallbacks = pipThumbs.toMap(),
-            canvasBackground = canvasBackground,
-            fillFrame = fill
-        )
-        val out = File(ctx.cacheDir, "export_${System.currentTimeMillis()}.mp4")
-        activeExportFile = out
-
-        val mime = if (useFallbackCodec || !capabilities.supportsH265) MimeTypes.VIDEO_H264 else videoCodec.mimeType
-        val encoderFactory = DefaultEncoderFactory.Builder(ctx)
-            .setEnableFallback(true)
-            .apply {
-                if (bitrateLevel > 0 || customBitrateMbps > 0.5f) {
-                    setRequestedVideoEncoderSettings(
-                        VideoEncoderSettings.Builder()
-                            .setBitrate(effectiveBitrateBps(w, h))
-                            .build()
-                    )
-                }
-            }
-            .build()
-
-        val t = Transformer.Builder(ctx)
-            .setVideoMimeType(mime)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .setEncoderFactory(encoderFactory)
-            .addListener(object : Transformer.Listener {
-                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                    viewModelScope.launch {
-                        export = ExportState.Running(0.98f, "Validating MP4 streams…")
-                        val validation = withContext(Dispatchers.IO) { ExportValidator.validate(out, expectAudio = false) }
-                        if (!validation.valid) {
-                            out.delete()
-                            export = ExportState.Failed(validation.summary)
-                            ExportService.stop(ctx)
-                            return@launch
-                        }
-                        val uri = withContext(Dispatchers.IO) { saveToGallery(out) }
-                        activeExportFile = null
-                        if (uri != null) {
-                            val entry = ExportHistoryEntry(
-                                id = System.currentTimeMillis(),
-                                projectName = projectName,
-                                uriString = uri.toString(),
-                                summary = validation.summary
-                            )
-                            exportHistory = (listOf(entry) + exportHistory).take(30)
-                            ExportHistoryStore.save(projectsDir, exportHistory)
-                        }
-                        export = if (uri != null) ExportState.Done(uri, validation)
-                        else ExportState.Failed("Could not save to Movies/VideoEditor. Check free storage.")
-                        ExportService.stop(ctx, if (uri != null) "Saved (${validation.summary})" else null)
-                    }
-                }
-
-                override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                    out.delete()
-                    activeExportFile = null
-                    // Automatic recoverable fallback: retry H.264 if H.265 or hardware encoder failed
-                    if (!useFallbackCodec && videoCodec == VideoCodec.H265) {
-                        export = ExportState.Running(0f, "Retrying with H.264 fallback…")
-                        runExport(useFallbackCodec = true)
-                        return
-                    }
-                    export = ExportState.Failed(exportException.message ?: "Export failed")
-                    ExportService.stop(ctx)
-                }
-            })
-            .build()
-
-        transformer = t
-        ExportService.start(ctx)
-        t.start(comp, out.absolutePath)
+        val layout = if (fillSnap) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
 
         viewModelScope.launch {
+            val comp = try {
+                export = ExportState.Running(0.02f, "Preparing timeline & PiP layers…")
+                withContext(Dispatchers.IO) {
+                    buildComposition(
+                        ctx = ctx,
+                        clips = clipsSnap,
+                        presentation = Presentation.createForWidthAndHeight(w, h, layout),
+                        outputWidth = w,
+                        outputHeight = h,
+                        tracks = tracksSnap,
+                        pipClips = pipsSnap,
+                        fps = fpsSnap,
+                        pipFallbacks = thumbsSnap,
+                        canvasBackground = bgSnap,
+                        fillFrame = fillSnap,
+                        includePipAudio = includePipAudio
+                    )
+                }
+            } catch (err: Throwable) {
+                val msg = "Export setup error: ${err.javaClass.simpleName}: ${err.message ?: "unknown"}"
+                logExportDiagnostic(msg)
+                export = ExportState.Failed(msg)
+                restorePreviewAfterExport()
+                return@launch
+            }
+
+            if (export !is ExportState.Running) {
+                restorePreviewAfterExport()
+                return@launch
+            }
+
+            val out = File(ctx.cacheDir, "export_${System.currentTimeMillis()}.mp4")
+            activeExportFile = out
+
+            val mime = if (useFallbackCodec || !capabilities.supportsH265) MimeTypes.VIDEO_H264 else videoCodec.mimeType
+            val encoderFactory = DefaultEncoderFactory.Builder(ctx)
+                .setEnableFallback(true)
+                .apply {
+                    if (bitrateLevel > 0 || customBitrateMbps > 0.5f) {
+                        setRequestedVideoEncoderSettings(
+                            VideoEncoderSettings.Builder()
+                                .setBitrate(effectiveBitrateBps(w, h))
+                                .build()
+                        )
+                    }
+                }
+                .build()
+
+            val t = Transformer.Builder(ctx)
+                .setVideoMimeType(mime)
+                .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                .setEncoderFactory(encoderFactory)
+                .addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        viewModelScope.launch {
+                            transformer = null
+                            export = ExportState.Running(0.98f, "Validating MP4 streams…")
+                            val validation = withContext(Dispatchers.IO) { ExportValidator.validate(out, expectAudio = false) }
+                            if (!validation.valid) {
+                                out.delete()
+                                activeExportFile = null
+                                export = ExportState.Failed(validation.summary)
+                                ExportService.stop(ctx)
+                                restorePreviewAfterExport()
+                                return@launch
+                            }
+                            val uri = withContext(Dispatchers.IO) { saveToGallery(out) }
+                            activeExportFile = null
+                            if (uri != null) {
+                                val entry = ExportHistoryEntry(
+                                    id = System.currentTimeMillis(),
+                                    projectName = projectName,
+                                    uriString = uri.toString(),
+                                    summary = validation.summary
+                                )
+                                exportHistory = (listOf(entry) + exportHistory).take(30)
+                                ExportHistoryStore.save(projectsDir, exportHistory)
+                            }
+                            export = if (uri != null) ExportState.Done(uri, validation)
+                            else ExportState.Failed("Could not save to Movies/VideoEditor. Check free storage.")
+                            ExportService.stop(ctx, if (uri != null) "Saved (${validation.summary})" else null)
+                            restorePreviewAfterExport()
+                        }
+                    }
+
+                    override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                        transformer = null
+                        out.delete()
+                        activeExportFile = null
+                        val causeMsg = exportException.cause?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: ""
+                        logExportDiagnostic(
+                            "Transformer onError [${exportException.errorCodeName}] res=${w}x${h} pips=${pipsSnap.size} " +
+                                "fallback=$useFallbackCodec pipAudio=$includePipAudio msg=${exportException.message} cause=$causeMsg"
+                        )
+                        // Stage 1 fallback: retry with H.264 if H.265 or hardware encoder rejected settings
+                        if (!useFallbackCodec && videoCodec == VideoCodec.H265) {
+                            export = ExportState.Running(0f, "Retrying with H.264 fallback…")
+                            runExport(useFallbackCodec = true, includePipAudio = includePipAudio)
+                            return
+                        }
+                        // Stage 2 fallback: if PiP video audio stream caused AudioMixer/codec error, retry with video-only PiP
+                        if (includePipAudio && pipsSnap.any { !it.isImage && it.visible && !it.muted }) {
+                            export = ExportState.Running(0f, "Retrying PiP export with safe audio mix…")
+                            runExport(useFallbackCodec = true, includePipAudio = false)
+                            return
+                        }
+                        val userMsg = buildString {
+                            append(exportException.message ?: "Export failed")
+                            append(" (${exportException.errorCodeName})")
+                            if (causeMsg.isNotBlank()) append("\n$causeMsg")
+                        }
+                        export = ExportState.Failed(userMsg)
+                        ExportService.stop(ctx)
+                        restorePreviewAfterExport()
+                    }
+                })
+                .build()
+
+            transformer = t
+            try {
+                ExportService.start(ctx)
+                t.start(comp, out.absolutePath)
+            } catch (err: Throwable) {
+                transformer = null
+                out.delete()
+                activeExportFile = null
+                val msg = "Could not start encoder: ${err.javaClass.simpleName}: ${err.message ?: "unknown"}"
+                logExportDiagnostic(msg)
+                export = ExportState.Failed(msg)
+                ExportService.stop(ctx)
+                restorePreviewAfterExport()
+                return@launch
+            }
+
             val holder = ProgressHolder()
             while (export is ExportState.Running && transformer === t) {
-                if (t.getProgress(holder) != Transformer.PROGRESS_STATE_NOT_STARTED) {
-                    val pct = holder.progress.coerceIn(0, 97)
-                    val label = if (pipClips.isNotEmpty()) "Compositing ${pipClips.size} PiP + main video… $pct%" else "Encoding video… $pct%"
-                    export = ExportState.Running(pct / 100f, label)
-                    ExportService.progress(ctx, pct, label)
+                runCatching {
+                    if (t.getProgress(holder) != Transformer.PROGRESS_STATE_NOT_STARTED) {
+                        val pct = holder.progress.coerceIn(0, 97)
+                        val label = if (pipsSnap.isNotEmpty()) "Compositing ${pipsSnap.size} PiP + main video… $pct%" else "Encoding video… $pct%"
+                        export = ExportState.Running(pct / 100f, label)
+                        ExportService.progress(ctx, pct, label)
+                    }
                 }
                 delay(250)
             }
@@ -2482,12 +2581,13 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun cancelExport() {
-        transformer?.cancel()
+        runCatching { transformer?.cancel() }
         transformer = null
         activeExportFile?.delete()
         activeExportFile = null
         export = ExportState.Idle
         ExportService.stop(ctx)
+        restorePreviewAfterExport()
     }
 
     fun dismissExport() { export = ExportState.Idle }

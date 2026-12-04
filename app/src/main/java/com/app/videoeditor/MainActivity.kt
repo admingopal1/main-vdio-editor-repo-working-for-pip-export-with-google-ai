@@ -16,6 +16,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogger()
         enableEdgeToEdge()
         val editorVm = vm
         setContent {
@@ -28,6 +29,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private class VideoEditorCrashHandler(
+        private val dir: java.io.File,
+        private val prev: Thread.UncaughtExceptionHandler?
+    ) : Thread.UncaughtExceptionHandler {
+        override fun uncaughtException(t: Thread, e: Throwable) {
+            runCatching {
+                java.io.File(dir, "last_crash.log").writeText(
+                    "Time: ${System.currentTimeMillis()}\nThread: ${t.name}\n${e.stackTraceToString()}"
+                )
+            }
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        if (prev is VideoEditorCrashHandler) return
+        Thread.setDefaultUncaughtExceptionHandler(VideoEditorCrashHandler(applicationContext.filesDir, prev))
     }
 
     override fun onStop() {

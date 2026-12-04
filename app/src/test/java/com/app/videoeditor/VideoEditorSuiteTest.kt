@@ -22,6 +22,7 @@ import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
+@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class VideoEditorSuiteTest {
 
     private val app: Application
@@ -1095,7 +1096,146 @@ class VideoEditorSuiteTest {
             vm.audioPreviewPlayer.release()
         }
     }
+
+    @Test
+    fun pipExportRegression_constantDimensionsZeroLeakDoubleBufferOverlapFilterAndFallbacks() {
+        val fallbackBmp = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(40, 180, 220))
+        }
+        val recycledBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { recycle() }
+        try {
+            // 1. Safe rendering with null or recycled source bitmaps (must never crash)
+            val safePip = PipClip(
+                id = 501L,
+                uri = Uri.parse("content://media/video/pip_safe"),
+                label = "SafePiP",
+                durationMs = 6_000L,
+                width = 1920,
+                height = 1080,
+                startMs = 0L,
+                endMs = 4_000L,
+                offsetMs = 2_000L,
+                borderWidth = 0.03f,
+                cornerRadius = 0.12f,
+                shadowEnabled = true,
+                chromaKeyEnabled = true,
+                blendMode = BlendModeType.Screen
+            )
+            val target = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
+            val scratch = IntArray(320 * 180)
+            renderStyledPipBitmapInto(null, safePip, target, scratch)
+            renderStyledPipBitmapInto(recycledBmp, safePip, target, scratch)
+            renderStyledPipBitmapInto(fallbackBmp, safePip, target, scratch)
+            assertEquals(320, target.width)
+            assertEquals(180, target.height)
+            target.recycle()
+
+            // 2. Long-duration PiP overlay: verify constant bitmap dimensions across before/active/after
+            //    and strict double-buffer reuse (at most 2 distinct Bitmap instances across 120 frames)
+            val overlay = createPipBitmapOverlay(
+                ctx = app,
+                pip = safePip,
+                effectiveOffsetMs = 2_000L,
+                clipTimelineStartMs = 0L,
+                outputWidth = 1920,
+                outputHeight = 1080,
+                fps = 30,
+                fallbackBitmap = fallbackBmp
+            ) as androidx.media3.effect.BitmapOverlay
+            overlay.configure(androidx.media3.common.util.Size(1920, 1080))
+            val distinctInstances = LinkedHashSet<Int>()
+            var expectedW = -1
+            var expectedH = -1
+            for (frameIdx in 0 until 120) {
+                val tsUs = frameIdx * 100_000L // 0s to 11.9s (spans before 2s, active 2s..6s, after 6s)
+                val bmp = overlay.getBitmap(tsUs)
+                assertFalse("Returned bitmap must never be recycled", bmp.isRecycled)
+                if (expectedW < 0) {
+                    expectedW = bmp.width
+                    expectedH = bmp.height
+                } else {
+                    assertEquals("BitmapOverlay width must stay constant across all frames", expectedW, bmp.width)
+                    assertEquals("BitmapOverlay height must stay constant across all frames", expectedH, bmp.height)
+                }
+                distinctInstances += System.identityHashCode(bmp)
+                val settings = overlay.getOverlaySettings(tsUs)
+                if (tsUs < 2_000_000L || tsUs > 6_000_000L) {
+                    assertEquals(0f, settings.alphaScale, 0.001f)
+                } else {
+                    assertTrue(settings.alphaScale > 0.5f)
+                }
+            }
+            assertTrue(
+                "Double-buffered PiP overlay should allocate at most 2 bitmaps across 120 frames, got ${distinctInstances.size}",
+                distinctInstances.size <= 2
+            )
+            overlay.release()
+
+            // 3. Multi-clip + multi-PiP + audio + titles + grading + overlap filtering + repeated builds
+            val clip1 = Clip(
+                id = 1L, uri = Uri.parse("content://media/video/c1"),
+                durationMs = 5_000L, width = 1920, height = 1080,
+                exposure = 0.2f, filter = Filter.Cinema,
+                layers = listOf(buildTitlePresetLayer(11L, TitlePreset.CinematicIntro))
+            )
+            val clip2 = Clip(
+                id = 2L, uri = Uri.parse("content://media/video/c2"),
+                durationMs = 5_000L, width = 1920, height = 1080
+            )
+            // pipA only overlaps clip1 (0..3s); pipB only overlaps clip2 (6..9s)
+            val pipA = safePip.copy(id = 601L, offsetMs = 0L, startMs = 0L, endMs = 3_000L, zIndex = 1)
+            val pipB = safePip.copy(id = 602L, offsetMs = 6_000L, startMs = 0L, endMs = 3_000L, zIndex = 2, blendMode = BlendModeType.Overlay)
+            val bgm = AudioTrack(701L, Uri.parse("content://media/audio/bgm"), "Music", volume = 0.6f, reverbAmount = 0.3f)
+            val pres = Presentation.createForWidthAndHeight(1920, 1080, Presentation.LAYOUT_SCALE_TO_FIT)
+
+            // Repeated composition builds (simulating back-to-back exports without app restart)
+            repeat(3) {
+                val compNoPip = buildComposition(app, listOf(clip1), pres, 1920, 1080, emptyList(), emptyList())
+                assertEquals(1, compNoPip.sequences.size)
+
+                val compMulti = buildComposition(
+                    ctx = app,
+                    clips = listOf(clip1, clip2),
+                    presentation = pres,
+                    outputWidth = 1920,
+                    outputHeight = 1080,
+                    tracks = listOf(bgm),
+                    pipClips = listOf(pipA, pipB),
+                    fps = 30,
+                    pipFallbacks = mapOf(pipA.id to fallbackBmp, pipB.id to fallbackBmp),
+                    includePipAudio = false
+                )
+                // Main video sequence + 1 BGM audio sequence (no extra PiP audio sequences when includePipAudio=false)
+                assertEquals(2, compMulti.sequences.size)
+                assertEquals(2, compMulti.sequences[0].editedMediaItems.size)
+                assertTrue(compMulti.sequences[0].editedMediaItems[0].effects.videoEffects.any { it is androidx.media3.effect.OverlayEffect })
+                assertTrue(compMulti.sequences[0].editedMediaItems[1].effects.videoEffects.any { it is androidx.media3.effect.OverlayEffect })
+            }
+
+            // Non-overlapping clip must NOT attach PiP OverlayEffect when it has no titles and no overlapping PiPs
+            val isolatedEffects = buildVideoEffects(
+                ctx = app,
+                c = clip2,
+                presentation = pres,
+                forExport = true,
+                fps = 30,
+                pipClips = listOf(pipA), // pipA ends at 3000ms
+                clipTimelineStartMs = 5_000L, // clip2 starts at 5000ms -> no overlap
+                projectTotalMs = 10_000L,
+                outputWidth = 1920,
+                outputHeight = 1080,
+                pipFallbacks = mapOf(pipA.id to fallbackBmp)
+            )
+            assertFalse(
+                "Clip outside PiP window should not allocate an unnecessary OverlayEffect",
+                isolatedEffects.any { it is androidx.media3.effect.OverlayEffect }
+            )
+        } finally {
+            fallbackBmp.recycle()
+        }
+    }
 }
+
 
 
 
