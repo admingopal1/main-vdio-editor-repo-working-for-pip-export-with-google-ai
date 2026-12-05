@@ -2211,7 +2211,174 @@ class VideoEditorSuiteTest {
         assertEquals(3, restoredPip.keyframes.size)
         assertEquals(1.35f, restoredPip.keyframes[0].cy1, 0.0001f)
     }
+
+    @Test
+    fun pipAudioExport_stereoGainProcessorHandles1To8ChannelsWithoutCrashing() {
+        val sampleRates = listOf(44_100, 48_000)
+        for (sr in sampleRates) {
+            for (ch in 1..8) {
+                val proc = StereoGainAudioProcessor(volume = 0.5f, forceStereo = true)
+                val outFmt = proc.configure(
+                    androidx.media3.common.audio.AudioProcessor.AudioFormat(
+                        sr,
+                        ch,
+                        androidx.media3.common.C.ENCODING_PCM_16BIT
+                    )
+                )
+                assertEquals(sr, outFmt.sampleRate)
+                assertEquals(EXPORT_MIX_CHANNELS, outFmt.channelCount)
+                proc.flush()
+
+                val frameCount = 64
+                val input = java.nio.ByteBuffer
+                    .allocateDirect(frameCount * ch * 2)
+                    .order(java.nio.ByteOrder.nativeOrder())
+                for (f in 0 until frameCount) {
+                    for (c in 0 until ch) {
+                        input.putShort(16_000)
+                    }
+                }
+                input.flip()
+                proc.queueInput(input)
+                val out = proc.output
+                assertEquals("Output must be 2ch PCM-16 for $ch-ch input", frameCount * 2 * 2, out.remaining())
+                val firstL = out.short.toInt()
+                val firstR = out.short.toInt()
+                assertTrue("Expected non-zero scaled left sample for $ch-ch, got $firstL", firstL > 2_000)
+                assertTrue("Expected non-zero scaled right sample for $ch-ch, got $firstR", firstR > 2_000)
+            }
+        }
+    }
+
+    @Test
+    fun pipAudioExport_wavResamplingAndPreExtractedPipAudioComposition() {
+        // 1. Verify 48 kHz -> 44.1 kHz stereo WAV synthesis with leading silence offset
+        val srcRate = 48_000
+        val srcFrames = 4_800 // 100 ms at 48 kHz
+        val stereoTone = FloatArray(srcFrames * 2) { idx ->
+            if (idx % 2 == 0) 0.5f else -0.5f
+        }
+        val wavFile = File(app.cacheDir, "test_pip_audio_${System.nanoTime()}.wav")
+        try {
+            writeStereoPcmWav(
+                outFile = wavFile,
+                leadingSilenceMs = 200L,
+                stereoFrames = stereoTone,
+                srcFrameCount = srcFrames,
+                srcSampleRate = srcRate,
+                volume = 0.8f,
+                targetSampleRate = EXPORT_MIX_SAMPLE_RATE_HZ
+            )
+            assertTrue("WAV file must exist", wavFile.exists())
+            val bytes = wavFile.readBytes()
+            assertTrue("WAV file must contain header + silence + audio", bytes.size > 44 + 35_000)
+
+            val hdr = java.nio.ByteBuffer.wrap(bytes, 0, 44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            assertEquals("RIFF", String(bytes, 0, 4))
+            assertEquals("WAVE", String(bytes, 8, 4))
+            assertEquals(EXPORT_MIX_CHANNELS.toShort(), hdr.getShort(22))
+            assertEquals(EXPORT_MIX_SAMPLE_RATE_HZ, hdr.getInt(24))
+            assertEquals(bytes.size - 44, hdr.getInt(40))
+
+            // Leading 200 ms silence region must be zero; audio region after 200 ms must be non-zero
+            val silenceBytes = (EXPORT_MIX_SAMPLE_RATE_HZ * 200L / 1000L * 4L).toInt()
+            val sampleInSilence = java.nio.ByteBuffer.wrap(bytes, 44 + 400, 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).short
+            assertEquals("Leading silence offset must be 0", 0.toShort(), sampleInSilence)
+            val sampleInAudioL = java.nio.ByteBuffer.wrap(bytes, 44 + silenceBytes + 400, 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).short.toInt()
+            val sampleInAudioR = java.nio.ByteBuffer.wrap(bytes, 44 + silenceBytes + 402, 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).short.toInt()
+            assertTrue("Left channel in audio region must be positive (~13107), got $sampleInAudioL", sampleInAudioL in 10_000..16_000)
+            assertTrue("Right channel in audio region must be negative (~-13107), got $sampleInAudioR", sampleInAudioR in -16_000..-10_000)
+
+            // 2. Main video + unmuted 1.0x PiP with pre-extracted WAV -> single clean PiP audio item, NO trailing silence
+            val mainClip = Clip(1L, Uri.parse("content://media/video/main"), 8_000L, 1920, 1080)
+            val pipNormal = PipClip(
+                id = 901L,
+                uri = Uri.parse("content://media/video/pip_normal"),
+                label = "PiP Audio",
+                durationMs = 4_000L,
+                width = 1080,
+                height = 1920,
+                startMs = 0L,
+                endMs = 4_000L,
+                offsetMs = 1_500L,
+                volume = 0.8f,
+                muted = false,
+                speed = 1f
+            )
+            val pres = Presentation.createForWidthAndHeight(1920, 1080, Presentation.LAYOUT_SCALE_TO_FIT)
+            val preMap = mapOf(pipNormal.id to wavFile)
+
+            val compNormal = buildComposition(
+                ctx = app,
+                clips = listOf(mainClip),
+                presentation = pres,
+                outputWidth = 1920,
+                outputHeight = 1080,
+                tracks = emptyList(),
+                pipClips = listOf(pipNormal),
+                includePipAudio = true,
+                preExtractedPipAudio = preMap
+            )
+            assertEquals("Expected main sequence + 1 PiP audio sequence", 2, compNormal.sequences.size)
+            val pipSeqNormal = compNormal.sequences[1]
+            assertEquals(
+                "1x pre-extracted PiP audio must be 1 uninterrupted WAV item with zero trailing silence",
+                1,
+                pipSeqNormal.editedMediaItems.size
+            )
+            assertEquals(Uri.fromFile(wavFile), pipSeqNormal.editedMediaItems[0].mediaItem.localConfiguration?.uri)
+            // Main video clip must be normalized with SonicAudioProcessor + StereoGainAudioProcessor for 44.1 kHz stereo mix
+            val mainAudioProcs = compNormal.sequences[0].editedMediaItems[0].effects.audioProcessors
+            assertTrue(mainAudioProcs.any { it is androidx.media3.common.audio.SonicAudioProcessor })
+            assertTrue(mainAudioProcs.any { it is StereoGainAudioProcessor })
+
+            // 3. Main photo clip + sped-up 1.5x PiP with offsetMs > 0 -> prepends silence outside SonicAudioProcessor
+            val photoMain = Clip(2L, Uri.parse("content://media/photo/bg"), 6_000L, 1080, 1920, isImage = true)
+            val pipFast = pipNormal.copy(id = 902L, offsetMs = 1_000L, speed = 1.5f)
+            val preMapFast = mapOf(pipFast.id to wavFile)
+            val compPhotoFast = buildComposition(
+                ctx = app,
+                clips = listOf(photoMain),
+                presentation = pres,
+                outputWidth = 1080,
+                outputHeight = 1920,
+                tracks = emptyList(),
+                pipClips = listOf(pipFast),
+                includePipAudio = true,
+                preExtractedPipAudio = preMapFast
+            )
+            assertEquals("Photo main + unmuted PiP must include PiP audio sequence", 2, compPhotoFast.sequences.size)
+            val pipSeqFast = compPhotoFast.sequences[1]
+            assertEquals("Sped-up offset PiP must have leading silence item + WAV item", 2, pipSeqFast.editedMediaItems.size)
+            assertTrue(
+                "Sped-up PiP WAV item must attach SonicAudioProcessor",
+                pipSeqFast.editedMediaItems[1].effects.audioProcessors.any { it is androidx.media3.common.audio.SonicAudioProcessor }
+            )
+            assertTrue(
+                "hasExpectedExportAudio must return true when photo main has pre-extracted PiP WAV",
+                hasExpectedExportAudio(app, listOf(photoMain), listOf(pipFast), emptyList(), includePipAudio = true, preExtractedPipAudio = preMapFast)
+            )
+
+            // 4. Muted PiP must NOT add an audio sequence even if a WAV exists in the map
+            val pipMuted = pipNormal.copy(id = 903L, muted = true)
+            val compMuted = buildComposition(
+                ctx = app,
+                clips = listOf(photoMain),
+                presentation = pres,
+                outputWidth = 1080,
+                outputHeight = 1920,
+                tracks = emptyList(),
+                pipClips = listOf(pipMuted),
+                includePipAudio = true,
+                preExtractedPipAudio = mapOf(pipMuted.id to wavFile)
+            )
+            assertEquals("Muted PiP must not create an audio sequence", 1, compMuted.sequences.size)
+        } finally {
+            wavFile.delete()
+        }
+    }
 }
+
 
 
 

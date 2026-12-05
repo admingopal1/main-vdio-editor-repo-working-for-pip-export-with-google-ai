@@ -15,12 +15,12 @@ import android.graphics.Shader
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.common.audio.ChannelMixingAudioProcessor
-import androidx.media3.common.audio.ChannelMixingMatrix
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.Size
 import androidx.media3.effect.BitmapOverlay
@@ -47,7 +47,9 @@ import androidx.media3.transformer.Effects
 import com.google.common.collect.ImmutableList
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -1007,29 +1009,101 @@ fun buildVideoEffects(
     return l
 }
 
-fun buildAudioProcessors(c: Clip): List<AudioProcessor> {
-    val l = mutableListOf<AudioProcessor>()
-    if (c.speed != 1f && !c.isImage) l += SonicAudioProcessor().apply { setSpeed(c.speed) }
-    if (!c.muted && (c.volume != 1f || c.fadeInMs > 0L || c.fadeOutMs > 0L)) {
-        if (c.fadeInMs > 0L || c.fadeOutMs > 0L) {
-            l += StudioAudioProcessor(
-                totalDurationMs = c.outputMs,
-                baseVolume = c.volume,
-                fadeInMs = c.fadeInMs,
-                fadeOutMs = c.fadeOutMs
-            )
-        } else {
-            l += volumeProcessor(c.volume)
+/**
+ * Safe PCM-16 Media3 [AudioProcessor] that scales audio gain and optionally normalizes any
+ * 1..8 channel input layout into 2-channel stereo for reliable Media3 [Composition] mixing.
+ * Unlike `ChannelMixingAudioProcessor` with default matrices, this never throws
+ * `UnhandledAudioFormatException` on 3/4/5/7/8-channel phone or spatial audio tracks.
+ */
+class StereoGainAudioProcessor(
+    private val volume: Float,
+    private val forceStereo: Boolean = true
+) : BaseAudioProcessor() {
+
+    private val frameScratch = FloatArray(8)
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.channelCount !in 1..8 ||
+            inputAudioFormat.sampleRate <= 0
+        ) {
+            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
+        val outChannels = if (forceStereo) EXPORT_MIX_CHANNELS else inputAudioFormat.channelCount
+        if (outChannels == inputAudioFormat.channelCount && abs(volume - 1f) < 0.001f) {
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+        return AudioProcessor.AudioFormat(
+            inputAudioFormat.sampleRate,
+            outChannels,
+            C.ENCODING_PCM_16BIT
+        )
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val inCh = inputAudioFormat.channelCount
+        val outCh = outputAudioFormat.channelCount
+        val remaining = inputBuffer.remaining()
+        if (remaining <= 0 || inCh <= 0) return
+        val frameCount = remaining / (inCh * 2)
+        if (frameCount <= 0) {
+            inputBuffer.position(inputBuffer.limit())
+            return
+        }
+        val outBuf = replaceOutputBuffer(frameCount * outCh * 2)
+        val gain = volume.coerceIn(0f, 4f)
+        for (f in 0 until frameCount) {
+            for (ch in 0 until inCh) {
+                frameScratch[ch] = inputBuffer.short / 32768f
+            }
+            if (outCh == EXPORT_MIX_CHANNELS) {
+                val (l, r) = downmixFrameToStereo(frameScratch, inCh)
+                val sl = (l * gain * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                val sr = (r * gain * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                outBuf.putShort(sl)
+                outBuf.putShort(sr)
+            } else {
+                for (ch in 0 until outCh) {
+                    val s = (frameScratch[ch] * gain * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                    outBuf.putShort(s)
+                }
+            }
+        }
+        outBuf.flip()
+    }
+}
+
+fun buildAudioProcessors(
+    c: Clip,
+    targetSampleRateHz: Int = 0,
+    normalizeToStereo: Boolean = false
+): List<AudioProcessor> {
+    if (c.isImage || c.muted) return emptyList()
+    val l = mutableListOf<AudioProcessor>()
+    if (c.speed != 1f || targetSampleRateHz > 0) {
+        l += SonicAudioProcessor().apply {
+            if (c.speed != 1f) setSpeed(c.speed)
+            if (targetSampleRateHz > 0) setOutputSampleRateHz(targetSampleRateHz)
+        }
+    }
+    if (c.fadeInMs > 0L || c.fadeOutMs > 0L) {
+        l += StudioAudioProcessor(
+            totalDurationMs = c.outputMs,
+            baseVolume = c.volume,
+            fadeInMs = c.fadeInMs,
+            fadeOutMs = c.fadeOutMs
+        )
+        if (normalizeToStereo) {
+            l += StereoGainAudioProcessor(1f, forceStereo = true)
+        }
+    } else if (c.volume != 1f || normalizeToStereo) {
+        l += StereoGainAudioProcessor(c.volume, forceStereo = normalizeToStereo)
     }
     return l
 }
 
-fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().apply {
-    putChannelMixingMatrix(ChannelMixingMatrix.create(1, 2).scaleBy(v))
-    putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(v))
-    putChannelMixingMatrix(ChannelMixingMatrix.create(6, 2).scaleBy(v))
-}
+fun volumeProcessor(v: Float, forceStereo: Boolean = true): AudioProcessor =
+    StereoGainAudioProcessor(volume = v, forceStereo = forceStereo)
 
 /**
  * Evaluates a PiP track's active OverlaySettings at [presentationTimeUs] (timeline clock).
@@ -1060,9 +1134,21 @@ fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlayS
 fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
     val r = MediaMetadataRetriever()
     val metaHasAudio = try {
-        r.setDataSource(ctx, uri)
-        val hasAudio = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
-        hasAudio?.equals("yes", ignoreCase = true) == true || hasAudio == "1"
+        val opened = try {
+            r.setDataSource(ctx, uri)
+            true
+        } catch (_: Exception) {
+            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                r.setDataSource(pfd.fileDescriptor)
+                true
+            } ?: false
+        }
+        if (opened) {
+            val hasAudio = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+            hasAudio?.equals("yes", ignoreCase = true) == true || hasAudio == "1"
+        } else {
+            false
+        }
     } catch (_: Exception) {
         false
     } finally {
@@ -1071,8 +1157,14 @@ fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
     if (metaHasAudio) return true
 
     val ex = android.media.MediaExtractor()
+    var pfd: android.os.ParcelFileDescriptor? = null
     return try {
-        ex.setDataSource(ctx, uri, null)
+        try {
+            ex.setDataSource(ctx, uri, null)
+        } catch (_: Exception) {
+            pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: return false
+            ex.setDataSource(pfd.fileDescriptor)
+        }
         var found = false
         for (i in 0 until ex.trackCount) {
             val mime = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME) ?: ""
@@ -1086,6 +1178,7 @@ fun hasAudioTrack(ctx: Context, uri: Uri): Boolean {
         false
     } finally {
         runCatching { ex.release() }
+        runCatching { pfd?.close() }
     }
 }
 
@@ -1146,12 +1239,27 @@ fun buildComposition(
     pipFallbacks: Map<Long, Bitmap> = emptyMap(),
     canvasBackground: CanvasBackground = CanvasBackground(),
     fillFrame: Boolean = false,
-    includePipAudio: Boolean = true
+    includePipAudio: Boolean = true,
+    preExtractedPipAudio: Map<Long, File> = emptyMap()
 ): Composition {
     val totalMs = clips.sumOf { it.outputMs }.coerceAtLeast(100L)
     val activePips = pipClips
         .filter { it.visible && it.outputMs > 0L }
         .sortedBy { it.zIndex }
+
+    val anySolo = tracks.any { it.solo && !it.muted }
+    val activeTracks = tracks.filter { !it.muted && (!anySolo || it.solo) }
+
+    val activeAudioPips = if (includePipAudio) {
+        activePips.filter { pip ->
+            if (pip.isImage || pip.muted || pip.volume <= 0.001f) return@filter false
+            val wav = preExtractedPipAudio[pip.id]
+            (wav != null && wav.exists() && wav.length() > 44L) || hasAudioTrack(ctx, pip.uri)
+        }
+    } else emptyList()
+
+    val hasMultiTrackAudio = activeAudioPips.isNotEmpty() || activeTracks.isNotEmpty()
+    val targetSampleRateHz = if (hasMultiTrackAudio) EXPORT_MIX_SAMPLE_RATE_HZ else 0
 
     val transmuxOnly = canLosslessTransmux(clips, activePips, tracks, Aspect.Original, fillFrame, fps, canvasBackground) &&
         clips.firstOrNull()?.let { it.width == outputWidth && it.height == outputHeight } == true
@@ -1193,16 +1301,21 @@ fun buildComposition(
             canvasBackground = canvasBackground,
             fillFrame = fillFrame
         )
-        builder.setEffects(Effects(buildAudioProcessors(c), videoEffects)).build()
+        val audioProcs = buildAudioProcessors(
+            c = c,
+            targetSampleRateHz = targetSampleRateHz,
+            normalizeToStereo = hasMultiTrackAudio
+        )
+        builder.setEffects(Effects(audioProcs, videoEffects)).build()
     }
     val mainSequence = EditedMediaItemSequence(mainItems)
     val sequences = mutableListOf<EditedMediaItemSequence>(mainSequence)
 
-    // Mix audio from any unmuted video PiP track that contains an audio stream
+    // Mix audio from any unmuted video PiP track that contains an audio stream.
+    // Prefer pre-extracted 44.1 kHz stereo WAV files (no dual-reader URI locks and no mid-sequence
+    // sample-rate switching); fall back to normalized direct PiP audio decoding if unavailable.
     if (includePipAudio) {
-        for (pip in activePips) {
-            if (pip.isImage || pip.muted || pip.volume <= 0.001f) continue
-            if (!hasAudioTrack(ctx, pip.uri)) continue
+        for (pip in activeAudioPips) {
             runCatching {
                 val effectiveOffsetMs = if (pip.offsetMs >= totalMs) 0L else pip.offsetMs.coerceAtLeast(0L)
                 val maxAllowedMs = (totalMs - effectiveOffsetMs).coerceAtLeast(100L)
@@ -1211,39 +1324,57 @@ fun buildComposition(
                 val clampedEndMs = minOf(sourceCeiling, safeStartMs + (maxAllowedMs * pip.speed).toLong())
                 if (clampedEndMs <= safeStartMs + 50L) return@runCatching
 
-                val pipAudioItems = mutableListOf<EditedMediaItem>()
-                if (effectiveOffsetMs > 0L) {
-                    pipAudioItems += buildSilenceEditedMediaItems(ctx, effectiveOffsetMs)
-                }
-                val pipAudioProcs = mutableListOf<AudioProcessor>()
-                if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
-                if (pip.volume != 1f) pipAudioProcs += volumeProcessor(pip.volume)
+                val preExtractedWav = preExtractedPipAudio[pip.id]
+                if (preExtractedWav != null && preExtractedWav.exists() && preExtractedWav.length() > 44L) {
+                    val pipAudioItems = mutableListOf<EditedMediaItem>()
+                    val hasSpeedChange = abs(pip.speed - 1f) >= 0.001f
+                    if (hasSpeedChange && effectiveOffsetMs > 0L) {
+                        pipAudioItems += buildSilenceEditedMediaItems(ctx, effectiveOffsetMs)
+                    }
+                    val wavProcs = if (hasSpeedChange) {
+                        listOf(
+                            SonicAudioProcessor().apply {
+                                setSpeed(pip.speed)
+                                setOutputSampleRateHz(EXPORT_MIX_SAMPLE_RATE_HZ)
+                            }
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(preExtractedWav)))
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(wavProcs, emptyList()))
+                        .build()
+                    sequences += EditedMediaItemSequence(pipAudioItems)
+                } else {
+                    val pipAudioItems = mutableListOf<EditedMediaItem>()
+                    if (effectiveOffsetMs > 0L) {
+                        pipAudioItems += buildSilenceEditedMediaItems(ctx, effectiveOffsetMs)
+                    }
+                    val pipAudioProcs = mutableListOf<AudioProcessor>()
+                    pipAudioProcs += SonicAudioProcessor().apply {
+                        if (pip.speed != 1f) setSpeed(pip.speed)
+                        setOutputSampleRateHz(EXPORT_MIX_SAMPLE_RATE_HZ)
+                    }
+                    pipAudioProcs += StereoGainAudioProcessor(pip.volume, forceStereo = true)
 
-                val mi = MediaItem.Builder()
-                    .setUri(pip.uri)
-                    .setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(safeStartMs)
-                            .setEndPositionMs(clampedEndMs)
-                            .build()
-                    ).build()
-                pipAudioItems += EditedMediaItem.Builder(mi)
-                    .setRemoveVideo(true)
-                    .setEffects(Effects(pipAudioProcs, emptyList()))
-                    .build()
-
-                val actualPipOutMs = ((clampedEndMs - safeStartMs) / pip.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(100L)
-                val trailingSilenceMs = totalMs - (effectiveOffsetMs + actualPipOutMs)
-                if (trailingSilenceMs > 50L) {
-                    pipAudioItems += buildSilenceEditedMediaItems(ctx, trailingSilenceMs)
+                    val mi = MediaItem.Builder()
+                        .setUri(pip.uri)
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(safeStartMs)
+                                .setEndPositionMs(clampedEndMs)
+                                .build()
+                        ).build()
+                    pipAudioItems += EditedMediaItem.Builder(mi)
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(pipAudioProcs, emptyList()))
+                        .build()
+                    sequences += EditedMediaItemSequence(pipAudioItems)
                 }
-                sequences += EditedMediaItemSequence(pipAudioItems)
             }
         }
     }
-
-    val anySolo = tracks.any { it.solo && !it.muted }
-    val activeTracks = tracks.filter { !it.muted && (!anySolo || it.solo) }
 
     // Collect voiceover windows for automatic audio ducking on music tracks
     val duckWindows = activeTracks
@@ -1292,15 +1423,21 @@ fun buildComposition(
             reverbAmount = t.reverbAmount
         )
         val procs = mutableListOf<AudioProcessor>()
-        if (t.speed != 1f || t.pitch != 1f) {
+        if (t.speed != 1f || t.pitch != 1f || targetSampleRateHz > 0) {
             procs += SonicAudioProcessor().apply {
-                setSpeed(t.speed)
-                setPitch(t.pitch)
+                if (t.speed != 1f) setSpeed(t.speed)
+                if (t.pitch != 1f) setPitch(t.pitch)
+                if (targetSampleRateHz > 0) setOutputSampleRateHz(targetSampleRateHz)
             }
         }
         when {
-            !studioProc.isNoOp() -> procs += studioProc
-            t.volume != 1f -> procs += volumeProcessor(t.volume)
+            !studioProc.isNoOp() -> {
+                procs += studioProc
+                if (hasMultiTrackAudio) procs += StereoGainAudioProcessor(1f, forceStereo = true)
+            }
+            t.volume != 1f || hasMultiTrackAudio -> {
+                procs += StereoGainAudioProcessor(t.volume, forceStereo = hasMultiTrackAudio)
+            }
         }
         audioItems += EditedMediaItem.Builder(mi)
             .setRemoveVideo(true)
@@ -1349,13 +1486,17 @@ fun hasExpectedExportAudio(
     clips: List<Clip>,
     pipClips: List<PipClip>,
     tracks: List<AudioTrack>,
-    includePipAudio: Boolean
+    includePipAudio: Boolean,
+    preExtractedPipAudio: Map<Long, File> = emptyMap()
 ): Boolean {
     val anySolo = tracks.any { it.solo && !it.muted }
     val activeTracks = tracks.filter { !it.muted && (!anySolo || it.solo) }
     if (activeTracks.isNotEmpty()) return true
     if (clips.any { !it.isImage && !it.muted && it.volume > 0.001f && hasAudioTrack(ctx, it.uri) }) return true
-    if (includePipAudio && pipClips.any { !it.isImage && it.visible && !it.muted && it.volume > 0.001f && hasAudioTrack(ctx, it.uri) }) return true
+    if (includePipAudio) {
+        if (preExtractedPipAudio.values.any { it.exists() && it.length() > 44L }) return true
+        if (pipClips.any { !it.isImage && it.visible && !it.muted && it.volume > 0.001f && hasAudioTrack(ctx, it.uri) }) return true
+    }
     return false
 }
 

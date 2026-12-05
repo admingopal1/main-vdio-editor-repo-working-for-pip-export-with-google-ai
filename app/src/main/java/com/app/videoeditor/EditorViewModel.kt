@@ -159,6 +159,12 @@ class EditorViewModel @JvmOverloads constructor(
     private var playlist: List<Clip> = emptyList()
     private var transformer: Transformer? = null
     private var activeExportFile: File? = null
+    private val activeTempExportFiles = mutableListOf<File>()
+
+    private fun cleanupTempExportFiles() {
+        activeTempExportFiles.forEach { runCatching { it.delete() } }
+        activeTempExportFiles.clear()
+    }
 
     val selected: Clip? get() = clips.firstOrNull { it.id == selectedId }
     val selectedPip: PipClip? get() = pipClips.firstOrNull { it.id == selectedPipId }
@@ -2767,7 +2773,11 @@ class EditorViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun runExport(useFallbackCodec: Boolean, includePipAudio: Boolean) {
+    private fun runExport(
+        useFallbackCodec: Boolean,
+        includePipAudio: Boolean,
+        preExtractPipAudio: Boolean = true
+    ) {
         val clipsSnap = clips.toList()
         val pipsSnap = pipClips.toList()
         val tracksSnap = audioTracks.toList()
@@ -2778,9 +2788,29 @@ class EditorViewModel @JvmOverloads constructor(
         val (w, h) = outputSize()
         val layout = if (fillSnap) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
 
+        cleanupTempExportFiles()
+
         viewModelScope.launch {
+            var tempPipAudioFiles: Map<Long, File> = emptyMap()
             val comp = try {
-                export = ExportState.Running(0.02f, "Preparing timeline & PiP layers…")
+                val hasActiveUnmutedVideoPip = includePipAudio &&
+                    pipsSnap.any { it.visible && !it.isImage && !it.muted && it.volume > 0.001f }
+                if (hasActiveUnmutedVideoPip && preExtractPipAudio) {
+                    export = ExportState.Running(0.01f, "Preparing PiP audio mix…")
+                    val projTotalMs = clipsSnap.sumOf { it.outputMs }.coerceAtLeast(100L)
+                    tempPipAudioFiles = withContext(Dispatchers.IO) {
+                        preExtractPipAudioTracks(ctx, pipsSnap, projTotalMs)
+                    }
+                    activeTempExportFiles.addAll(tempPipAudioFiles.values)
+                }
+
+                if (export !is ExportState.Running) {
+                    cleanupTempExportFiles()
+                    restorePreviewAfterExport()
+                    return@launch
+                }
+
+                export = ExportState.Running(0.03f, "Preparing timeline & PiP layers…")
                 withContext(Dispatchers.IO) {
                     buildComposition(
                         ctx = ctx,
@@ -2794,10 +2824,12 @@ class EditorViewModel @JvmOverloads constructor(
                         pipFallbacks = thumbsSnap,
                         canvasBackground = bgSnap,
                         fillFrame = fillSnap,
-                        includePipAudio = includePipAudio
+                        includePipAudio = includePipAudio,
+                        preExtractedPipAudio = tempPipAudioFiles
                     )
                 }
             } catch (err: Throwable) {
+                cleanupTempExportFiles()
                 val msg = "Export setup error: ${err.javaClass.simpleName}: ${err.message ?: "unknown"}"
                 logExportDiagnostic(msg)
                 export = ExportState.Failed(msg)
@@ -2806,6 +2838,7 @@ class EditorViewModel @JvmOverloads constructor(
             }
 
             if (export !is ExportState.Running) {
+                cleanupTempExportFiles()
                 restorePreviewAfterExport()
                 return@launch
             }
@@ -2838,9 +2871,17 @@ class EditorViewModel @JvmOverloads constructor(
                             transformer = null
                             export = ExportState.Running(0.98f, "Validating MP4 streams…")
                             val validation = withContext(Dispatchers.IO) {
-                                val expectAudio = hasExpectedExportAudio(ctx, clipsSnap, pipsSnap, tracksSnap, includePipAudio)
+                                val expectAudio = hasExpectedExportAudio(
+                                    ctx = ctx,
+                                    clips = clipsSnap,
+                                    pipClips = pipsSnap,
+                                    tracks = tracksSnap,
+                                    includePipAudio = includePipAudio,
+                                    preExtractedPipAudio = tempPipAudioFiles
+                                )
                                 ExportValidator.validate(out, expectAudio = expectAudio)
                             }
+                            cleanupTempExportFiles()
                             if (!validation.valid) {
                                 out.delete()
                                 activeExportFile = null
@@ -2872,21 +2913,42 @@ class EditorViewModel @JvmOverloads constructor(
                         transformer = null
                         out.delete()
                         activeExportFile = null
+                        cleanupTempExportFiles()
                         val causeMsg = exportException.cause?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: ""
                         logExportDiagnostic(
                             "Transformer onError [${exportException.errorCodeName}] res=${w}x${h} pips=${pipsSnap.size} " +
-                                "fallback=$useFallbackCodec pipAudio=$includePipAudio msg=${exportException.message} cause=$causeMsg"
+                                "fallback=$useFallbackCodec pipAudio=$includePipAudio preExtract=$preExtractPipAudio " +
+                                "msg=${exportException.message} cause=$causeMsg"
                         )
                         // Stage 1 fallback: retry with H.264 if H.265 or hardware encoder rejected settings
                         if (!useFallbackCodec && videoCodec == VideoCodec.H265) {
                             export = ExportState.Running(0f, "Retrying with H.264 fallback…")
-                            runExport(useFallbackCodec = true, includePipAudio = includePipAudio)
+                            runExport(
+                                useFallbackCodec = true,
+                                includePipAudio = includePipAudio,
+                                preExtractPipAudio = preExtractPipAudio
+                            )
                             return
                         }
-                        // Stage 2 fallback: if PiP video audio stream caused AudioMixer/codec error, retry with video-only PiP
-                        if (includePipAudio && pipsSnap.any { !it.isImage && it.visible && !it.muted }) {
+                        // Stage 2 fallback: try direct normalized PiP audio mixing before ever dropping PiP audio
+                        val hasUnmutedVideoPip = pipsSnap.any { !it.isImage && it.visible && !it.muted && it.volume > 0.001f }
+                        if (includePipAudio && preExtractPipAudio && hasUnmutedVideoPip) {
+                            export = ExportState.Running(0f, "Retrying PiP export with direct audio mix…")
+                            runExport(
+                                useFallbackCodec = true,
+                                includePipAudio = true,
+                                preExtractPipAudio = false
+                            )
+                            return
+                        }
+                        // Stage 3 last-resort fallback: if both pre-extracted WAV and direct PiP audio failed, keep video-only PiP
+                        if (includePipAudio && hasUnmutedVideoPip) {
                             export = ExportState.Running(0f, "Retrying PiP export with safe audio mix…")
-                            runExport(useFallbackCodec = true, includePipAudio = false)
+                            runExport(
+                                useFallbackCodec = true,
+                                includePipAudio = false,
+                                preExtractPipAudio = false
+                            )
                             return
                         }
                         val userMsg = buildString {
@@ -2909,6 +2971,7 @@ class EditorViewModel @JvmOverloads constructor(
                 transformer = null
                 out.delete()
                 activeExportFile = null
+                cleanupTempExportFiles()
                 val msg = "Could not start encoder: ${err.javaClass.simpleName}: ${err.message ?: "unknown"}"
                 logExportDiagnostic(msg)
                 export = ExportState.Failed(msg)
@@ -2937,6 +3000,7 @@ class EditorViewModel @JvmOverloads constructor(
         transformer = null
         activeExportFile?.delete()
         activeExportFile = null
+        cleanupTempExportFiles()
         export = ExportState.Idle
         ExportService.stop(ctx)
         restorePreviewAfterExport()
@@ -2976,6 +3040,7 @@ class EditorViewModel @JvmOverloads constructor(
         }
         transformer = null
         activeExportFile?.delete()
+        cleanupTempExportFiles()
         thumbnailCache.clearMemory()
         multiPipController.releaseExtraPlayers()
         multiAudioEngine.releaseExtraPlayers()
