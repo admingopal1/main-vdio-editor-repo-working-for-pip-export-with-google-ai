@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -18,12 +19,17 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material3.Button
@@ -46,15 +52,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Compare
 import com.app.videoeditor.BlendModeType
 import com.app.videoeditor.CanvasBackgroundMode
 import com.app.videoeditor.Clip
@@ -63,34 +66,24 @@ import com.app.videoeditor.Filter
 import com.app.videoeditor.PipClip
 import com.app.videoeditor.fmt
 import com.app.videoeditor.interpKeyframes
-import com.app.videoeditor.ui.theme.StudioAccentAmber
-import com.app.videoeditor.ui.theme.StudioBg
-import com.app.videoeditor.ui.theme.StudioBorder
-import com.app.videoeditor.ui.theme.StudioPipCoral
-import com.app.videoeditor.ui.theme.StudioPrimary
-import com.app.videoeditor.ui.theme.StudioSurfaceElevated
-import com.app.videoeditor.ui.theme.StudioTextSecondary
+import com.app.videoeditor.ui.theme.LocalStudioColors
 import kotlin.math.roundToInt
 
 @Composable
 fun PreviewCanvas(
     vm: EditorViewModel,
     clip: Clip?,
-    pos: Long,
-    projPos: Long,
     modifier: Modifier = Modifier,
     onAddMedia: () -> Unit,
     onSelectPip: (Long) -> Unit
 ) {
+    val colors = LocalStudioColors.current
     val density = LocalDensity.current
-    val timelineMs = if (vm.previewAll) projPos else vm.currentProjectCursorMs()
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(listOf(StudioBg, Color(0xFF06070B)))
-            ),
+            .background(colors.stage),
         contentAlignment = Alignment.Center
     ) {
         val ratio = vm.aspect.ratio
@@ -115,10 +108,10 @@ fun PreviewCanvas(
                 .size(canvasW, canvasH)
                 .clip(RoundedCornerShape(8.dp))
                 .background(bgBrush)
-                .border(1.dp, StudioBorder.copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
+                .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center
         ) {
-            // 1. Primary video player
+            // 1. Primary video player (isolated from playhead ticks)
             AndroidView(
                 factory = { c ->
                     PlayerView(c).apply {
@@ -152,22 +145,13 @@ fun PreviewCanvas(
                 }
             }
 
-            // 3. Live Picture-in-Picture overlay layers (sorted bottom-to-top by zIndex, interactive drag!)
-            val activePips = vm.pipClips
-                .filter { it.visible && (timelineMs in it.offsetMs..it.timelineEndMs || it.id == vm.selectedPipId) }
-                .sortedBy { it.zIndex }
-            val activeVideoPipId = vm.activeVideoPip(timelineMs)?.id
-
-            activePips.forEach { pip ->
-                PipPreviewTile(
+            // 3. Live Picture-in-Picture overlay layers (leaf read of playbackClock)
+            if (vm.pipClips.isNotEmpty()) {
+                PipPreviewLayerHost(
                     vm = vm,
-                    pip = pip,
-                    timelineMs = timelineMs,
                     canvasWPx = canvasWPx,
                     canvasHPx = canvasHPx,
-                    isSelected = pip.id == vm.selectedPipId,
-                    isPlayingVideoPip = !pip.isImage && pip.id == activeVideoPipId,
-                    onSelect = { onSelectPip(pip.id) }
+                    onSelectPip = onSelectPip
                 )
             }
 
@@ -181,30 +165,33 @@ fun PreviewCanvas(
                         Modifier
                             .size(64.dp)
                             .clip(RoundedCornerShape(18.dp))
-                            .background(StudioSurfaceElevated)
-                            .border(1.dp, StudioBorder, RoundedCornerShape(18.dp)),
+                            .background(colors.panel)
+                            .border(1.dp, colors.border, RoundedCornerShape(18.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Rounded.MovieCreation,
                             contentDescription = "New video project",
-                            tint = StudioPrimary,
+                            tint = colors.tallyAccent,
                             modifier = Modifier.size(32.dp)
                         )
                     }
                     Spacer(Modifier.height(14.dp))
-                    Text("Start a Pro Edit", color = Color.White, style = MaterialTheme.typography.titleLarge)
+                    Text("Obsidian Frame Studio", color = colors.textPrimary, style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Import videos & photos for multi-track PiP, effects, captions, audio mastering & MP4 export.",
-                        color = StudioTextSecondary,
-                        style = MaterialTheme.typography.bodySmall
+                        "Import videos & photos for multi-track PiP, LUT color grading, captions, audio mastering & MP4 export.",
+                        color = colors.textSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(16.dp))
                     Button(
                         onClick = onAddMedia,
                         shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.testTag("empty_add_media_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("empty_add_media_button")
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
@@ -215,11 +202,11 @@ fun PreviewCanvas(
 
             // 5. Reels/Shorts safe-zone guides
             if (vm.safeZone) {
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.2f).background(Color(0x33FF3B30)))
-                Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(0.12f).background(Color(0x33FF3B30)))
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.2f).background(colors.safeZone))
+                Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(0.12f).background(colors.safeZone))
             }
 
-            // 6. Crisp HUD timecode, PiP count, Before/After grade toggle & frame steppers
+            // 6. Top-right HUD: accessible 1-frame steppers + Before/After grade toggle
             if (clip != null) {
                 Row(
                     modifier = Modifier
@@ -231,40 +218,52 @@ fun PreviewCanvas(
                     if (!clip.isImage) {
                         Row(
                             Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xB3090A0F))
-                                .border(0.5.dp, StudioBorder, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.hudScrim)
+                                .border(0.6.dp, colors.border, RoundedCornerShape(10.dp)),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                Icons.Rounded.ChevronLeft,
-                                contentDescription = "Previous frame",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(22.dp)
+                            Box(
+                                Modifier
+                                    .widthIn(min = 38.dp)
+                                    .heightIn(min = 38.dp)
                                     .clickable { vm.stepFrame(-1) }
-                                    .testTag("step_back_frame_button")
-                            )
-                            Text("1f", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                            Icon(
-                                Icons.Rounded.ChevronRight,
-                                contentDescription = "Next frame",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(22.dp)
+                                    .testTag("step_back_frame_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ChevronLeft,
+                                    contentDescription = "Previous frame",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Text("1f", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
+                            Box(
+                                Modifier
+                                    .widthIn(min = 38.dp)
+                                    .heightIn(min = 38.dp)
                                     .clickable { vm.stepFrame(1) }
-                                    .testTag("step_forward_frame_button")
-                            )
+                                    .testTag("step_forward_frame_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = "Next frame",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                     Row(
                         Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (vm.bypassGrading) StudioAccentAmber.copy(alpha = 0.9f) else Color(0xB3090A0F))
-                            .border(0.5.dp, if (vm.bypassGrading) StudioAccentAmber else StudioBorder, RoundedCornerShape(8.dp))
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (vm.bypassGrading) colors.keyframeAccent else colors.hudScrim)
+                            .border(0.6.dp, if (vm.bypassGrading) colors.keyframeAccent else colors.border, RoundedCornerShape(10.dp))
                             .clickable { vm.bypassGrading = !vm.bypassGrading }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
                             .testTag("compare_grade_button"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -272,49 +271,94 @@ fun PreviewCanvas(
                         Icon(
                             Icons.Rounded.Compare,
                             contentDescription = "Before and after grade toggle",
-                            tint = if (vm.bypassGrading) Color.Black else Color.White,
-                            modifier = Modifier.size(13.dp)
+                            tint = if (vm.bypassGrading) Color.Black else colors.textPrimary,
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             if (vm.bypassGrading) "Orig" else "Grade",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (vm.bypassGrading) Color.Black else Color.White
+                            color = if (vm.bypassGrading) Color.Black else colors.textPrimary
                         )
                     }
                 }
 
-                Row(
+                // 7. Bottom-left leaf timecode HUD (only this pill recomposes during playback)
+                PreviewHudTimecode(
+                    vm = vm,
+                    clip = clip,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
-                        .background(Color(0xB3090A0F), RoundedCornerShape(8.dp))
-                        .border(0.5.dp, StudioBorder, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val label = if (vm.previewAll) {
-                        "ALL ${fmt(projPos)} / ${fmt(vm.playlistTotalMs())}"
-                    } else {
-                        "${fmt(pos)} / ${fmt(clip.trimmedMs)}"
-                    }
-                    Text(label, style = MaterialTheme.typography.labelSmall, color = Color.White)
-                    if (vm.pipClips.isNotEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, tint = StudioPipCoral, modifier = Modifier.size(12.dp))
-                            Text("${vm.pipClips.size} PiP", style = MaterialTheme.typography.labelSmall, color = StudioPipCoral)
-                        }
-                    }
-                    if (vm.reversingClip) {
-                        Text(
-                            "Reversing ${(vm.reverseProgress * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = StudioAccentAmber
-                        )
-                    }
-                }
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun PreviewHudTimecode(
+    vm: EditorViewModel,
+    clip: Clip,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalStudioColors.current
+    val pos = vm.playbackClock.positionMs
+    val projPos = vm.playbackClock.projectPositionMs
+
+    Row(
+        modifier = modifier
+            .background(colors.hudScrim, RoundedCornerShape(8.dp))
+            .border(0.6.dp, colors.border, RoundedCornerShape(8.dp))
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val label = if (vm.previewAll) {
+            "ALL ${fmt(projPos)} / ${fmt(vm.playlistTotalMs())}"
+        } else {
+            "${fmt(pos)} / ${fmt(clip.trimmedMs)}"
+        }
+        Text(label, style = MaterialTheme.typography.labelSmall, color = colors.textPrimary)
+        if (vm.pipClips.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, tint = colors.pipTrack, modifier = Modifier.size(12.dp))
+                Text("${vm.pipClips.size} PiP", style = MaterialTheme.typography.labelSmall, color = colors.pipTrack)
+            }
+        }
+        if (vm.reversingClip) {
+            Text(
+                "Reversing ${(vm.reverseProgress * 100).toInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.tallyAccent
+            )
+        }
+    }
+}
+
+@Composable
+private fun PipPreviewLayerHost(
+    vm: EditorViewModel,
+    canvasWPx: Float,
+    canvasHPx: Float,
+    onSelectPip: (Long) -> Unit
+) {
+    val timelineMs = vm.playbackClock.projectPositionMs
+    val activePips = vm.pipClips
+        .filter { it.visible && (timelineMs in it.offsetMs..it.timelineEndMs || it.id == vm.selectedPipId) }
+        .sortedBy { it.zIndex }
+    val activeVideoPipId = vm.activeVideoPip(timelineMs)?.id
+
+    activePips.forEach { pip ->
+        PipPreviewTile(
+            vm = vm,
+            pip = pip,
+            timelineMs = timelineMs,
+            canvasWPx = canvasWPx,
+            canvasHPx = canvasHPx,
+            isSelected = pip.id == vm.selectedPipId,
+            isPlayingVideoPip = !pip.isImage && pip.id == activeVideoPipId,
+            onSelect = { onSelectPip(pip.id) }
+        )
     }
 }
 
@@ -329,6 +373,7 @@ private fun PipPreviewTile(
     isPlayingVideoPip: Boolean,
     onSelect: () -> Unit
 ) {
+    val colors = LocalStudioColors.current
     val density = LocalDensity.current
     val frac = if (pip.outputMs > 0L) ((timelineMs - pip.offsetMs).toFloat() / pip.outputMs).coerceIn(0f, 1f) else 0f
     val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
@@ -360,7 +405,7 @@ private fun PipPreviewTile(
             else Modifier
         )
         .then(
-            if (isSelected) Modifier.border(BorderStroke(2.dp, StudioPipCoral), shape)
+            if (isSelected) Modifier.border(BorderStroke(2.dp, colors.pipTrack), shape)
             else Modifier
         )
         .pointerInput(pip.id) {
@@ -407,10 +452,10 @@ private fun PipPreviewTile(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(3.dp)
-                    .background(Color(0xBB090A0F), RoundedCornerShape(4.dp))
+                    .background(colors.hudScrim, RoundedCornerShape(4.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             ) {
-                Text(pip.blendMode.label, style = MaterialTheme.typography.labelSmall, color = StudioAccentAmber)
+                Text(pip.blendMode.label, style = MaterialTheme.typography.labelSmall, color = colors.keyframeAccent)
             }
         }
     }

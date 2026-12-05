@@ -1,15 +1,19 @@
-@file:OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package com.app.videoeditor
 
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
+import androidx.media3.transformer.Codec
 import androidx.test.core.app.ApplicationProvider
+import com.app.videoeditor.ui.DockCategory
+import com.app.videoeditor.ui.InspectorDetent
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,6 +24,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 
+@OptIn(UnstableApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
@@ -1234,7 +1239,268 @@ class VideoEditorSuiteTest {
             fallbackBmp.recycle()
         }
     }
+
+    @Test
+    fun phase0_buildSilenceEditedMediaItems_reusesCompactWavForLongOffsets() {
+        val fiveMinMs = 300_000L
+        val items = buildSilenceEditedMediaItems(app, fiveMinMs)
+        // 300,000ms / 2,000ms chunk = 150 compact clipped items sharing one <= 400 KB WAV
+        assertEquals(150, items.size)
+        val wavFile = File(app.cacheDir, "silence_2000.wav")
+        assertTrue("Reusable 2s silent WAV must exist at ${wavFile.absolutePath}", wavFile.exists())
+        assertTrue(
+            "Reusable 2s silent WAV must stay compact (<= 400 KB), got ${wavFile.length()} bytes",
+            wavFile.length() in 100_000L..400_000L
+        )
+        // Fractional remainder: 2,500ms -> 2 items (2,000ms + 500ms clipped)
+        val partial = buildSilenceEditedMediaItems(app, 2_500L)
+        assertEquals(2, partial.size)
+        assertEquals(500L, partial[1].mediaItem.clippingConfiguration.endPositionMs)
+        assertTrue(buildSilenceEditedMediaItems(app, 0L).isEmpty())
+    }
+
+    @Test
+    fun phase0_waveformDiskCacheAndThumbnailLru_evictAndRoundTrip() {
+        val testUri = Uri.parse("content://media/audio/cache_test_${System.nanoTime()}")
+        val expected = floatArrayOf(0.05f, 0.25f, 0.72f, 0.99f, 0.41f, 0.12f)
+        Waveform.writeCached(app, testUri, expected, bucketMs = 100)
+        val restored = Waveform.readCached(app, testUri, bucketMs = 100)
+        assertNotNull("Expected cached waveform hit", restored)
+        assertEquals(expected.size, restored!!.size)
+        for (i in expected.indices) {
+            assertEquals(expected[i], restored[i], 0.0001f)
+        }
+
+        // MediaThumbnailCache enforces memory cap and evicts oldest entries cleanly
+        val cache = MediaThumbnailCache(app, maxMemoryBytes = 2 * 1024 * 1024)
+        // Each 512x512 ARGB_8888 bitmap is ~1 MB; inserting 4 must evict the earliest entries
+        val bitmaps = (0 until 4).map { Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888) }
+        try {
+            bitmaps.forEachIndexed { idx, bmp -> cache.put("k$idx", bmp) }
+            assertTrue(
+                "LRU cache size (${cache.currentSizeBytes}) must stay <= max (${cache.maxSizeBytes})",
+                cache.currentSizeBytes <= cache.maxSizeBytes
+            )
+            assertNull("Oldest bitmap k0 should have been evicted", cache.get("k0"))
+            assertNotNull("Newest bitmap k3 should remain resident", cache.get("k3"))
+        } finally {
+            cache.clearMemory()
+            bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
+
+        val clock = PlaybackClock()
+        clock.update(posMs = 1_250L, projPosMs = 4_500L, playing = true)
+        assertEquals(1_250L, clock.positionMs)
+        assertEquals(4_500L, clock.projectPositionMs)
+        assertTrue(clock.isPlaying)
+    }
+
+    @Test
+    fun phase0_duplicateClip_generatesFreshUniqueTextLayerIds() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val origLayer = TextLayer(id = 42L, text = "Original Title")
+            val clip = Clip(
+                id = 10L,
+                uri = Uri.parse("content://media/video/dup_src"),
+                durationMs = 5_000L,
+                width = 1920,
+                height = 1080,
+                layers = listOf(origLayer)
+            )
+            vm.clips = listOf(clip)
+            vm.selectedId = clip.id
+            vm.selectedLayerId = origLayer.id
+
+            vm.duplicate()
+            assertEquals(2, vm.clips.size)
+            val copy = vm.clips[1]
+            assertEquals(1, copy.layers.size)
+            assertNotEquals(
+                "Duplicated clip must regenerate fresh unique TextLayer IDs",
+                origLayer.id,
+                copy.layers.first().id
+            )
+
+            // Updating the copied clip's text layer must NOT mutate the original clip's layer
+            vm.selectedId = copy.id
+            vm.updateLayer(copy.layers.first().id) { it.copy(text = "Edited Copy") }
+            assertEquals("Original Title", vm.clips[0].layers.first().text)
+            assertEquals("Edited Copy", vm.clips[1].layers.first().text)
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase0_groupedRippleDelete_shiftsDownstreamByFullGroupDuration() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val groupId = 777L
+            val c1 = Clip(1L, Uri.parse("content://v/1"), 3_000L, 1920, 1080, groupId = groupId)
+            val c2 = Clip(2L, Uri.parse("content://v/2"), 4_000L, 1920, 1080, groupId = groupId)
+            val c3 = Clip(3L, Uri.parse("content://v/3"), 5_000L, 1920, 1080)
+            vm.clips = listOf(c1, c2, c3)
+            vm.selectedId = c1.id // Selecting c1 deletes the entire group (3s + 4s = 7s)
+            vm.pipClips = listOf(
+                PipClip(10L, Uri.parse("content://v/pip"), "LatePiP", 2_000L, 720, 1280, offsetMs = 9_000L)
+            )
+            vm.addAudio(Uri.parse("content://a/late"), name = "LateBGM", offsetMs = 8_500L)
+            vm.markers = listOf(
+                TimelineMarker(30L, 10_000L, "Climax")
+            )
+
+            vm.rippleDeleteSelected(forceRipple = true)
+            assertEquals(1, vm.clips.size)
+            assertEquals(c3.id, vm.clips.first().id)
+            // Full 7,000ms removed: 9,000 -> 2,000; 8,500 -> 1,500; 10,000 -> 3,000
+            assertEquals(2_000L, vm.pipClips.first().offsetMs)
+            assertEquals(1_500L, vm.audioTracks.first().offsetMs)
+            assertEquals(3_000L, vm.markers.first().timeMs)
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase0_cleanupOrphanedGeneratedMedia_deletesUnreferencedAndPreservesReferenced() {
+        val vm = EditorViewModel(app)
+        val genDir = File(app.filesDir, "generated_media").apply { mkdirs() }
+        val legacyProjDir = File(app.filesDir, "projects").apply { mkdirs() }
+        val keepFile = File(genDir, "freeze_keep_${System.nanoTime()}.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val orphanGen = File(genDir, "freeze_orphan_${System.nanoTime()}.png").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val orphanLegacy = File(legacyProjDir, "freeze_legacy_${System.nanoTime()}.png").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+        try {
+            vm.clips = listOf(
+                Clip(1L, Uri.fromFile(keepFile), 3_000L, 1920, 1080, isImage = true)
+            )
+            val removed = vm.cleanupOrphanedGeneratedMedia()
+            assertTrue("Expected at least 2 orphaned files cleaned, got $removed", removed >= 2)
+            assertTrue("Referenced freeze frame must be preserved", keepFile.exists())
+            assertFalse("Unreferenced generated freeze frame must be deleted", orphanGen.exists())
+            assertFalse("Legacy unreferenced freeze frame in projectsDir must be deleted", orphanLegacy.exists())
+        } finally {
+            keepFile.delete()
+            orphanGen.delete()
+            orphanLegacy.delete()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase0_overlayRelease_recyclesCanvasBackgroundAndKaraokeBitmaps() {
+        val clip = Clip(1L, Uri.parse("content://v/1"), 4_000L, 1920, 1080)
+        val bgOverlay = createCanvasBackgroundOverlay(
+            clip,
+            1080,
+            1920,
+            CanvasBackground(CanvasBackgroundMode.Solid, Color.DKGRAY)
+        ) as androidx.media3.effect.BitmapOverlay
+        val bgBmp = bgOverlay.getBitmap(0L)
+        assertFalse(bgBmp.isRecycled)
+        bgOverlay.release()
+        assertTrue("Canvas background overlay bitmap must be recycled on release()", bgBmp.isRecycled)
+
+        val karaokeLayer = TextLayer(
+            id = 88L,
+            text = "One Two Three",
+            template = CaptionTemplate.KaraokeHighlight,
+            words = SrtCodec.buildWordTimings("One Two Three"),
+            startFrac = 0f,
+            endFrac = 1f
+        )
+        val karaokeClip = clip.copy(durationMs = 3_000L, startMs = 0L, endMs = 3_000L)
+        val textOverlay = createRichTextOverlay(app, karaokeClip, karaokeLayer, forExport = true) as androidx.media3.effect.BitmapOverlay
+        val b0 = textOverlay.getBitmap(200_000L)    // Word 0 ("One")
+        val b1 = textOverlay.getBitmap(1_500_000L)  // Word 1 ("Two")
+        val b2 = textOverlay.getBitmap(2_600_000L)  // Word 2 ("Three") -> b0 should now be recycled!
+        assertFalse("Current karaoke bitmap b2 must remain active", b2.isRecycled)
+        assertTrue("Superseded karaoke bitmap b0 must be recycled after double-buffer advance", b0.isRecycled)
+        textOverlay.release()
+        assertTrue("Active karaoke bitmap b2 must be recycled on release()", b2.isRecycled)
+        assertTrue("Previous karaoke bitmap b1 must be recycled on release()", b1.isRecycled)
+    }
+
+    @Test
+    fun phase0_audioBitrateEncoderFactoryAndExpectedAudioCheck() {
+        var capturedFormat: Format? = null
+        val stubDelegate = object : Codec.EncoderFactory {
+            override fun createForAudioEncoding(format: Format): Codec {
+                capturedFormat = format
+                throw UnsupportedOperationException("Stub delegate invoked cleanly")
+            }
+            override fun createForVideoEncoding(format: Format): Codec {
+                throw UnsupportedOperationException("Video delegate")
+            }
+        }
+        val factory = AudioBitrateEncoderFactory(stubDelegate, audioBitrateBps = 320_000)
+        val baseFormat = Format.Builder().setSampleMimeType("audio/mp4a-latm").setAverageBitrate(128_000).build()
+        try {
+            factory.createForAudioEncoding(baseFormat)
+        } catch (_: UnsupportedOperationException) {
+            // Expected from stub
+        }
+        assertNotNull(capturedFormat)
+        assertEquals(320_000, capturedFormat!!.averageBitrate)
+        assertEquals(320_000, capturedFormat!!.peakBitrate)
+        assertTrue(factory.audioNeedsEncoding())
+
+        val photoOnly = listOf(Clip(1L, Uri.parse("content://img/1"), 3_000L, 1080, 1920, isImage = true))
+        val mutedTrack = listOf(AudioTrack(1L, Uri.parse("content://a/1"), "Muted", muted = true))
+        val activeTrack = listOf(AudioTrack(2L, Uri.parse("content://a/2"), "Music", muted = false))
+        assertFalse(hasExpectedExportAudio(app, photoOnly, emptyList(), mutedTrack, includePipAudio = true))
+        assertTrue(hasExpectedExportAudio(app, photoOnly, emptyList(), activeTrack, includePipAudio = false))
+    }
+
+    @Test
+    fun phase1_undoRedoPreservesSelectionAndObsidianFrameUiState() {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        val vm = factory.create(EditorViewModel::class.java)
+        try {
+            val layerA = TextLayer(id = 11L, text = "Hello")
+            val c1 = Clip(1L, Uri.parse("content://v/1"), 4_000L, 1920, 1080, layers = listOf(layerA))
+            val c2 = Clip(2L, Uri.parse("content://v/2"), 4_000L, 1920, 1080)
+            val pip1 = PipClip(5L, Uri.parse("content://v/pip"), "Cam", 3_000L, 720, 1280)
+            vm.clips = listOf(c1, c2)
+            vm.pipClips = listOf(pip1)
+            vm.selectedId = c1.id
+            vm.selectedPipId = pip1.id
+            vm.selectedLayerId = layerA.id
+
+            // Perform an undoable edit while focused on c1 / pip1 / layerA
+            vm.update(c1.id) { it.copy(brightness = 0.25f) }
+            // Switch selection away to c2 before undoing
+            vm.selectedId = c2.id
+            vm.selectedPipId = null
+            vm.selectedLayerId = null
+
+            vm.undo()
+            assertEquals("Undo must restore selected clip ID", c1.id, vm.selectedId)
+            assertEquals("Undo must restore selected PiP ID", pip1.id, vm.selectedPipId)
+            assertEquals("Undo must restore selected text layer ID", layerA.id, vm.selectedLayerId)
+            assertEquals(0f, vm.clips.first().brightness, 0.001f)
+
+            // Verify Obsidian Frame dock categories and 3-detent sheet cycling
+            assertEquals(7, DockCategory.entries.size)
+            assertEquals(InspectorDetent.Standard, InspectorDetent.Compact.next())
+            assertEquals(InspectorDetent.Expanded, InspectorDetent.Standard.next())
+            assertEquals(InspectorDetent.Compact, InspectorDetent.Expanded.next())
+        } finally {
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
 }
+
 
 
 

@@ -16,6 +16,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
@@ -38,6 +39,7 @@ import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -318,6 +320,10 @@ fun createCanvasBackgroundOverlay(
         override fun getBitmap(presentationTimeUs: Long): Bitmap = bmp
         override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
             OverlaySettings.Builder().setOverlayFrameAnchor(0f, 0f).setBackgroundFrameAnchor(0f, 0f).build()
+        override fun release() {
+            super.release()
+            runCatching { if (!bmp.isRecycled) bmp.recycle() }
+        }
     }
 }
 
@@ -1195,9 +1201,7 @@ fun buildComposition(
 
                 val pipAudioItems = mutableListOf<EditedMediaItem>()
                 if (effectiveOffsetMs > 0L) {
-                    pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
-                        .setRemoveVideo(true)
-                        .build()
+                    pipAudioItems += buildSilenceEditedMediaItems(ctx, effectiveOffsetMs)
                 }
                 val pipAudioProcs = mutableListOf<AudioProcessor>()
                 if (pip.speed != 1f) pipAudioProcs += SonicAudioProcessor().apply { setSpeed(pip.speed) }
@@ -1219,9 +1223,7 @@ fun buildComposition(
                 val actualPipOutMs = ((clampedEndMs - safeStartMs) / pip.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(100L)
                 val trailingSilenceMs = totalMs - (effectiveOffsetMs + actualPipOutMs)
                 if (trailingSilenceMs > 50L) {
-                    pipAudioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, trailingSilenceMs))))
-                        .setRemoveVideo(true)
-                        .build()
+                    pipAudioItems += buildSilenceEditedMediaItems(ctx, trailingSilenceMs)
                 }
                 sequences += EditedMediaItemSequence(pipAudioItems)
             }
@@ -1246,9 +1248,7 @@ fun buildComposition(
         if (effectiveOffsetMs >= totalMs) continue
         val audioItems = mutableListOf<EditedMediaItem>()
         if (effectiveOffsetMs > 0L) {
-            audioItems += EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(makeSilence(ctx, effectiveOffsetMs))))
-                .setRemoveVideo(true)
-                .build()
+            audioItems += buildSilenceEditedMediaItems(ctx, effectiveOffsetMs)
         }
         val loop = t.loop && effectiveOffsetMs == 0L && !loopUsed
         if (loop) loopUsed = true
@@ -1301,4 +1301,50 @@ fun buildComposition(
         .experimentalSetForceAudioTrack(true)
         .build()
 }
+
+/**
+ * Delegating Media3 [Codec.EncoderFactory] that applies the user-selected AAC audio bitrate
+ * ([audioBitrateBps]) when configuring audio encoders while preserving all video encoder
+ * fallback behavior of the underlying [delegate].
+ */
+class AudioBitrateEncoderFactory(
+    private val delegate: Codec.EncoderFactory,
+    private val audioBitrateBps: Int
+) : Codec.EncoderFactory {
+    override fun createForAudioEncoding(format: Format): Codec {
+        val targetBitrate = audioBitrateBps.coerceIn(64_000, 320_000)
+        val requested = format.buildUpon()
+            .setAverageBitrate(targetBitrate)
+            .setPeakBitrate(targetBitrate)
+            .build()
+        return delegate.createForAudioEncoding(requested)
+    }
+
+    override fun createForVideoEncoding(format: Format): Codec =
+        delegate.createForVideoEncoding(format)
+
+    override fun audioNeedsEncoding(): Boolean = true
+
+    override fun videoNeedsEncoding(): Boolean = delegate.videoNeedsEncoding()
+}
+
+/**
+ * Determines whether the exported MP4 is expected to contain an audio track based on active
+ * Audio Studio tracks, unmuted video clips with audio streams, and unmuted video PiPs.
+ */
+fun hasExpectedExportAudio(
+    ctx: Context,
+    clips: List<Clip>,
+    pipClips: List<PipClip>,
+    tracks: List<AudioTrack>,
+    includePipAudio: Boolean
+): Boolean {
+    val anySolo = tracks.any { it.solo && !it.muted }
+    val activeTracks = tracks.filter { !it.muted && (!anySolo || it.solo) }
+    if (activeTracks.isNotEmpty()) return true
+    if (clips.any { !it.isImage && !it.muted && it.volume > 0.001f && hasAudioTrack(ctx, it.uri) }) return true
+    if (includePipAudio && pipClips.any { !it.isImage && it.visible && !it.muted && it.volume > 0.001f && hasAudioTrack(ctx, it.uri) }) return true
+    return false
+}
+
 

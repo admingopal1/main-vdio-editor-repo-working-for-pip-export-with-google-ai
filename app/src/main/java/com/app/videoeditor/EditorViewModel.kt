@@ -63,6 +63,10 @@ class EditorViewModel @JvmOverloads constructor(
     private val lutsDir = File(ctx.filesDir, "luts").apply { mkdirs() }
     private val fontsDir = File(ctx.filesDir, "fonts").apply { mkdirs() }
     private val reversedDir = File(ctx.filesDir, "reversed").apply { mkdirs() }
+    private val generatedMediaDir = File(ctx.filesDir, "generated_media").apply { mkdirs() }
+
+    val thumbnailCache = MediaThumbnailCache(ctx)
+    val playbackClock = PlaybackClock()
 
     // ---------- device capabilities ----------
     val capabilities: DeviceExportCapabilities = DeviceCapabilitiesProbe.probe()
@@ -164,13 +168,16 @@ class EditorViewModel @JvmOverloads constructor(
             markers = markers,
             aspect = aspect,
             fill = fill,
-            canvasBackground = canvasBackground
+            canvasBackground = canvasBackground,
+            selectedId = selectedId,
+            selectedPipId = selectedPipId,
+            selectedLayerId = selectedLayerId
         )
 
     private fun record(force: Boolean = false) {
         leavePlayAll()
         val now = SystemClock.uptimeMillis()
-        if (force || now - lastRecord > 800) {
+        if (force || lastRecord == 0L || now - lastRecord > 800) {
             undoStack.addLast(currentSnapshot())
             if (undoStack.size > 60) undoStack.removeFirst()
             redoStack.clear()
@@ -188,6 +195,9 @@ class EditorViewModel @JvmOverloads constructor(
         aspect = s.aspect
         fill = s.fill
         canvasBackground = s.canvasBackground
+        if (s.selectedId != null) selectedId = s.selectedId
+        if (s.selectedPipId != null) selectedPipId = s.selectedPipId
+        selectedLayerId = s.selectedLayerId
         fixSelection()
     }
 
@@ -221,6 +231,19 @@ class EditorViewModel @JvmOverloads constructor(
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (previewAll) syncPlaylistItem()
+                syncPlaybackClock()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                syncPlaybackClock()
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                syncPlaybackClock()
             }
         })
         viewModelScope.launch {
@@ -286,18 +309,27 @@ class EditorViewModel @JvmOverloads constructor(
     private suspend fun saveNow() {
         val id = projectId
         if (id.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
         val json = serializeProjectJson()
         val thumb = clips.firstOrNull()?.let { thumbs[it.id] }
+        val clipCountSnap = clips.size
+        val durationSnap = totalMs
+        val nameSnap = projectName
         withContext(Dispatchers.IO) {
             val recoveryFile = File(projectsDir, "$id.autosave.tmp")
             writeTextAtomic(recoveryFile, json)
             writeTextAtomic(File(projectsDir, "$id.json"), json)
             recoveryFile.delete()
             val jpg = File(projectsDir, "$id.jpg")
-            if (thumb != null) runCatching { jpg.outputStream().use { thumb.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
-            else jpg.delete()
+            if (thumb != null && !thumb.isRecycled) {
+                runCatching { jpg.outputStream().use { thumb.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
+            } else {
+                jpg.delete()
+            }
         }
-        refreshProjects()
+        // Update only this project's summary in memory instead of re-reading every JSON file on disk
+        val updated = ProjectInfo(id, nameSnap, nowMs, clipCountSnap, durationSnap)
+        projects = (listOf(updated) + projects.filterNot { it.id == id }).sortedByDescending { it.updated }
     }
 
     private suspend fun refreshProjects() {
@@ -440,6 +472,9 @@ class EditorViewModel @JvmOverloads constructor(
         thumbs.clear(); thumbs.putAll(l.thumbs)
         pipThumbs.clear(); pipThumbs.putAll(l.pipThumbs)
         clipFilmstrips.clear(); filmstripLoading.clear()
+        thumbnailCache.clearMemory()
+        l.thumbs.forEach { (k, b) -> thumbnailCache.put("thumb_$k", b) }
+        l.pipThumbs.forEach { (k, b) -> thumbnailCache.put("pip_$k", b) }
         undoStack.clear(); redoStack.clear(); undoCount = 0; redoCount = 0
         multiSelectedIds = emptySet()
         pendingMissingClipsJson.clear(); pendingMissingClipsJson.putAll(l.missingClipsJson)
@@ -496,6 +531,7 @@ class EditorViewModel @JvmOverloads constructor(
         projectId = System.currentTimeMillis().toString()
         projectName = name
         thumbs.clear(); pipThumbs.clear(); clipFilmstrips.clear(); filmstripLoading.clear()
+        thumbnailCache.clearMemory()
         undoStack.clear(); redoStack.clear(); undoCount = 0; redoCount = 0
         multiSelectedIds = emptySet()
         pendingMissingClipsJson.clear(); pendingMissingPipsJson.clear(); pendingMissingAudioJson.clear()
@@ -680,6 +716,7 @@ class EditorViewModel @JvmOverloads constructor(
                 File(projectsDir, "$id.json").delete()
                 File(projectsDir, "$id.autosave.tmp").delete()
                 File(projectsDir, "$id.jpg").delete()
+                cleanupOrphanedGeneratedMedia()
             }
             refreshProjects()
             if (wasCurrent) {
@@ -687,6 +724,55 @@ class EditorViewModel @JvmOverloads constructor(
                 if (next == null || !loadInto(next)) { startEmpty("My project"); saveNow() }
             }
         }
+    }
+
+    /** Removes generated freeze-frame PNGs, reversed MP4s, and voiceover files unreferenced by any saved project. */
+    internal fun cleanupOrphanedGeneratedMedia(): Int {
+        val referenced = HashSet<String>()
+        (projectsDir.listFiles { f -> f.extension == "json" } ?: emptyArray()).forEach { f ->
+            runCatching {
+                val raw = f.readText()
+                // Collect any referenced file paths inside saved project JSONs
+                val o = JSONObject(raw)
+                val cArr = o.optJSONArray("clips")
+                if (cArr != null) for (i in 0 until cArr.length()) {
+                    val cj = cArr.getJSONObject(i)
+                    cj.optString("uri", "").takeIf { it.isNotBlank() }?.let { referenced += it }
+                    cj.optString("origUri", "").takeIf { it.isNotBlank() }?.let { referenced += it }
+                }
+                val pArr = o.optJSONArray("pips")
+                if (pArr != null) for (i in 0 until pArr.length()) {
+                    pArr.getJSONObject(i).optString("uri", "").takeIf { it.isNotBlank() }?.let { referenced += it }
+                }
+                val aArr = o.optJSONArray("audio")
+                if (aArr != null) for (i in 0 until aArr.length()) {
+                    aArr.getJSONObject(i).optString("uri", "").takeIf { it.isNotBlank() }?.let { referenced += it }
+                }
+            }
+        }
+        // Also keep anything currently open in memory
+        clips.forEach { referenced += it.uri.toString(); it.originalUriBeforeReverse?.let { o -> referenced += o } }
+        pipClips.forEach { referenced += it.uri.toString() }
+        audioTracks.forEach { referenced += it.uri.toString() }
+
+        var deleted = 0
+        val candidateDirs = listOf(generatedMediaDir, reversedDir)
+        for (dir in candidateDirs) {
+            (dir.listFiles() ?: emptyArray()).forEach { file ->
+                val uriStr = Uri.fromFile(file).toString()
+                if (uriStr !in referenced && file.absolutePath !in referenced) {
+                    if (runCatching { file.delete() }.getOrDefault(false)) deleted++
+                }
+            }
+        }
+        // Clean legacy freeze_*.png mistakenly written into projectsDir in earlier versions
+        (projectsDir.listFiles { f -> f.name.startsWith("freeze_") && f.extension == "png" } ?: emptyArray()).forEach { file ->
+            val uriStr = Uri.fromFile(file).toString()
+            if (uriStr !in referenced && file.absolutePath !in referenced) {
+                if (runCatching { file.delete() }.getOrDefault(false)) deleted++
+            }
+        }
+        return deleted
     }
 
     // ---------- importing (main & PiP) ----------
@@ -922,7 +1008,13 @@ class EditorViewModel @JvmOverloads constructor(
         if (multiSelectedIds.isEmpty()) return
         if (trackLockedMain) { toast("Main track is locked"); return }
         record(true)
-        clips = clips.filterNot { it.id in multiSelectedIds }
+        val removedIds = multiSelectedIds.toSet()
+        clips = clips.filterNot { it.id in removedIds }
+        removedIds.forEach { delId ->
+            thumbs.remove(delId)
+            clipFilmstrips.remove(delId)
+            thumbnailCache.remove("thumb_$delId")
+        }
         multiSelectedIds = emptySet()
         fixSelection()
     }
@@ -974,24 +1066,11 @@ class EditorViewModel @JvmOverloads constructor(
         if (clip.isImage || clipFilmstrips.containsKey(clip.id) || !filmstripLoading.add(clip.id)) return
         viewModelScope.launch {
             val frames = withContext(Dispatchers.IO) {
-                val out = mutableListOf<Bitmap>()
-                val r = MediaMetadataRetriever()
-                try {
-                    r.setDataSource(ctx, clip.uri)
-                    val count = 5
-                    val span = (clip.endMs - clip.startMs).coerceAtLeast(100L)
-                    for (i in 0 until count) {
-                        val tUs = (clip.startMs + (span * i) / count) * 1000L
-                        val b = r.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 144)
-                        if (b != null) out += b
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    runCatching { r.release() }
-                }
-                out
+                thumbnailCache.loadOrExtractFilmstrip(clip, count = 5, thumbPx = 144)
             }
-            if (frames.isNotEmpty()) clipFilmstrips[clip.id] = frames
+            if (frames.isNotEmpty() && clips.any { it.id == clip.id }) {
+                clipFilmstrips[clip.id] = frames
+            }
             filmstripLoading.remove(clip.id)
         }
     }
@@ -1119,7 +1198,7 @@ class EditorViewModel @JvmOverloads constructor(
         val localMs = player.currentPosition.coerceIn(0L, c.trimmedMs)
         val absTimeMs = c.startMs + localMs
         viewModelScope.launch {
-            val stillFile = File(projectsDir, "freeze_${System.currentTimeMillis()}.png")
+            val stillFile = File(generatedMediaDir, "freeze_${System.currentTimeMillis()}.png")
             val ok = withContext(Dispatchers.IO) { extractFreezeFramePng(ctx, c.uri, absTimeMs, stillFile) }
             if (!ok) { toast("Could not capture frame at playhead"); return@launch }
             val stillUri = Uri.fromFile(stillFile)
@@ -1193,7 +1272,9 @@ class EditorViewModel @JvmOverloads constructor(
         if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
         record(true)
-        val copy = c.copy(id = nextId++, groupId = null)
+        // Regenerate unique IDs for all copied text/caption layers to avoid duplicate Compose keys & edits
+        val clonedLayers = c.layers.map { it.copy(id = nextId++) }
+        val copy = c.copy(id = nextId++, groupId = null, layers = clonedLayers)
         thumbs[c.id]?.let { thumbs[copy.id] = it }
         val i = clips.indexOfFirst { it.id == c.id }
         clips = clips.toMutableList().apply { add(i + 1, copy) }
@@ -1222,11 +1303,18 @@ class EditorViewModel @JvmOverloads constructor(
     fun rippleDeleteSelected(forceRipple: Boolean = rippleEditEnabled) {
         if (trackLockedMain) { toast("Main track is locked"); return }
         val c = selected ?: return
-        val clipStartMs = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
-        val removedMs = c.outputMs
+        val gid = c.groupId
+        val deletedIds = if (gid != null) clips.filter { it.groupId == gid }.map { it.id }.toSet() else setOf(c.id)
+        val clipStartMs = clips.takeWhile { it.id !in deletedIds }.sumOf { it.outputMs }
+        val removedMs = clips.filter { it.id in deletedIds }.sumOf { it.outputMs }
         record(true)
-        val i = clips.indexOfFirst { it.id == c.id }
-        clips = if (c.groupId != null) clips.filter { it.groupId != c.groupId } else clips.filter { it.id != c.id }
+        val i = clips.indexOfFirst { it.id in deletedIds }.coerceAtLeast(0)
+        clips = clips.filterNot { it.id in deletedIds }
+        deletedIds.forEach { delId ->
+            thumbs.remove(delId)
+            clipFilmstrips.remove(delId)
+            thumbnailCache.remove("thumb_$delId")
+        }
         if (forceRipple) {
             pipClips = pipClips.map { p ->
                 if (p.offsetMs > clipStartMs) p.copy(offsetMs = (p.offsetMs - removedMs).coerceAtLeast(0L)) else p
@@ -1282,6 +1370,8 @@ class EditorViewModel @JvmOverloads constructor(
         if (trackLockedPip) { toast("PiP tracks are locked"); return }
         record(true)
         pipClips = pipClips.filter { it.id != id }
+        pipThumbs.remove(id)
+        thumbnailCache.remove("pip_$id")
         if (selectedPipId == id) selectedPipId = pipClips.firstOrNull()?.id
     }
 
@@ -1766,7 +1856,9 @@ class EditorViewModel @JvmOverloads constructor(
         val key = uri.toString()
         if (waves.containsKey(key) || !waveLoading.add(key)) return
         viewModelScope.launch {
-            val w = withContext(Dispatchers.IO) { Waveform.compute(ctx, uri) } ?: FloatArray(0)
+            val w = withContext(Dispatchers.IO) {
+                thumbnailCache.withDecodePermit { Waveform.computeCached(ctx, uri) }
+            } ?: FloatArray(0)
             waves[key] = w
             waveLoading.remove(key)
         }
@@ -2227,6 +2319,7 @@ class EditorViewModel @JvmOverloads constructor(
         }
         val before = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
         val timelineMs = before + (localMs / c.speed).toLong()
+        playbackClock.update(localMs, timelineMs, playing = false)
         syncPipPlayback(timelineMs, mainIsPlaying = false)
         syncAudioPreview(timelineMs, mainIsPlaying = false)
     }
@@ -2281,11 +2374,19 @@ class EditorViewModel @JvmOverloads constructor(
 
     fun playlistTotalMs(): Long = if (previewAll) playlist.sumOf { it.outputMs } else 0L
 
+    fun syncPlaybackClock() {
+        val p = player.currentPosition.coerceAtLeast(0L)
+        val proj = if (previewAll) projectPositionMs() else currentProjectCursorMs()
+        playbackClock.update(p, proj, player.isPlaying)
+    }
+
     fun seekProject(ms: Long) {
         var acc = 0L
         for ((i, c) in playlist.withIndex()) {
             if (ms < acc + c.outputMs || i == playlist.lastIndex) {
-                player.seekTo(i, ((ms - acc) * c.speed).toLong().coerceAtLeast(0L))
+                val localMs = ((ms - acc) * c.speed).toLong().coerceAtLeast(0L)
+                player.seekTo(i, localMs)
+                playbackClock.update(localMs, ms, player.isPlaying)
                 syncPipPlayback(ms, mainIsPlaying = player.isPlaying)
                 syncAudioPreview(ms, mainIsPlaying = player.isPlaying)
                 return
@@ -2300,12 +2401,14 @@ class EditorViewModel @JvmOverloads constructor(
             player.pause()
             pipPlayer.pause()
             audioPreviewPlayer.pause()
+            syncPlaybackClock()
         } else {
             if (player.playbackState == Player.STATE_ENDED) {
                 if (previewAll) player.seekTo(0, 0L) else player.seekTo(0)
             }
             player.play()
             val cur = currentProjectCursorMs()
+            playbackClock.update(player.currentPosition.coerceAtLeast(0L), cur, playing = true)
             syncPipPlayback(cur, mainIsPlaying = true)
             syncAudioPreview(cur, mainIsPlaying = true)
         }
@@ -2466,7 +2569,7 @@ class EditorViewModel @JvmOverloads constructor(
             activeExportFile = out
 
             val mime = if (useFallbackCodec || !capabilities.supportsH265) MimeTypes.VIDEO_H264 else videoCodec.mimeType
-            val encoderFactory = DefaultEncoderFactory.Builder(ctx)
+            val baseEncoderFactory = DefaultEncoderFactory.Builder(ctx)
                 .setEnableFallback(true)
                 .apply {
                     if (bitrateLevel > 0 || customBitrateMbps > 0.5f) {
@@ -2478,6 +2581,7 @@ class EditorViewModel @JvmOverloads constructor(
                     }
                 }
                 .build()
+            val encoderFactory = AudioBitrateEncoderFactory(baseEncoderFactory, audioBitrateKbps * 1000)
 
             val t = Transformer.Builder(ctx)
                 .setVideoMimeType(mime)
@@ -2485,17 +2589,20 @@ class EditorViewModel @JvmOverloads constructor(
                 .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        viewModelScope.launch {
+                        viewModelScope.launch onCompletedLaunch@{
                             transformer = null
                             export = ExportState.Running(0.98f, "Validating MP4 streams…")
-                            val validation = withContext(Dispatchers.IO) { ExportValidator.validate(out, expectAudio = false) }
+                            val validation = withContext(Dispatchers.IO) {
+                                val expectAudio = hasExpectedExportAudio(ctx, clipsSnap, pipsSnap, tracksSnap, includePipAudio)
+                                ExportValidator.validate(out, expectAudio = expectAudio)
+                            }
                             if (!validation.valid) {
                                 out.delete()
                                 activeExportFile = null
                                 export = ExportState.Failed(validation.summary)
                                 ExportService.stop(ctx)
                                 restorePreviewAfterExport()
-                                return@launch
+                                return@onCompletedLaunch
                             }
                             val uri = withContext(Dispatchers.IO) { saveToGallery(out) }
                             activeExportFile = null
@@ -2617,8 +2724,13 @@ class EditorViewModel @JvmOverloads constructor(
     override fun onCleared() {
         runCatching { recorder?.stop() }
         recorder?.release()
-        transformer?.cancel()
+        if (transformer != null || export is ExportState.Running) {
+            runCatching { transformer?.cancel() }
+            runCatching { ExportService.stop(ctx) }
+        }
+        transformer = null
         activeExportFile?.delete()
+        thumbnailCache.clearMemory()
         player.release()
         pipPlayer.release()
         audioPreviewPlayer.release()

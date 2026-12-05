@@ -4,6 +4,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -12,24 +15,73 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.app.videoeditor.R
 
-// Flagship Studio Dark Palette (Obsidian + Electric Cobalt + Amber Keyframe + Emerald Audio + Magenta PiP)
-val StudioBg = Color(0xFF090A0F)
-val StudioSurface = Color(0xFF12141D)
-val StudioSurfaceElevated = Color(0xFF1A1D2A)
-val StudioBorder = Color(0xFF282D3F)
-val StudioPrimary = Color(0xFF5B8CFF)
-val StudioPrimaryContainer = Color(0xFF1C2B54)
-val StudioAccentAmber = Color(0xFFFFB84D)
-val StudioAudioEmerald = Color(0xFF1FA968)
-val StudioPipCoral = Color(0xFFE84C88)
-val StudioTextIndigo = Color(0xFF4C6EF5)
-val StudioTextPrimary = Color(0xFFF3F5FA)
-val StudioTextSecondary = Color(0xFF8E96AD)
-val StudioDanger = Color(0xFFFF4D5E)
+/**
+ * Obsidian Frame — Calibrated colorist-neutral dark studio palette.
+ * Neutral dark surfaces avoid chromatic bias while grading footage; functional track and
+ * tally accents communicate hierarchy clearly at a glance.
+ */
+val StudioStage = Color(0xFF08090C)
+val StudioBg = Color(0xFF0A0B0F)
+val StudioSurface = Color(0xFF111318)
+val StudioSurfaceElevated = Color(0xFF171A22)
+val StudioSurfaceHigh = Color(0xFF212530)
+val StudioBorder = Color(0xFF2A303E)
 
-val DisplayFontFamily = FontFamily(Font(R.font.space_grotesk, FontWeight.Normal))
-val BodyFontFamily = FontFamily(Font(R.font.plus_jakarta_sans, FontWeight.Normal))
-val MonoFontFamily = FontFamily(Font(R.font.jetbrains_mono, FontWeight.Normal))
+// Functional Obsidian Frame Accents
+val StudioPrimary = Color(0xFFFF6B4A)           // Signal Amber-Coral tally/playhead/CTA
+val StudioPrimaryContainer = Color(0xFF3A1D17)
+val StudioVideoBlue = Color(0xFF3B82F6)         // Slate Steel main video track
+val StudioPipCoral = Color(0xFF8B5CF6)          // Electric Indigo PiP overlay track
+val StudioTextIndigo = Color(0xFFF59E0B)        // Warm Gold text & caption track
+val StudioAudioEmerald = Color(0xFF10B981)      // Emerald Signal audio & waveform track
+val StudioAccentAmber = Color(0xFF22D3EE)       // Pure Cyan keyframe / smart accent
+val StudioTextPrimary = Color(0xFFF3F5FA)
+val StudioTextSecondary = Color(0xFF8F98AD)
+val StudioDanger = Color(0xFFEF4444)            // Tally Red destructive / record
+val StudioHudScrim = Color(0xCC0B0D12)
+val StudioSafeZoneOverlay = Color(0x33EF4444)
+
+@Immutable
+data class StudioColors(
+    val stage: Color = StudioStage,
+    val bg: Color = StudioBg,
+    val chrome: Color = StudioSurface,
+    val panel: Color = StudioSurfaceElevated,
+    val elevated: Color = StudioSurfaceHigh,
+    val border: Color = StudioBorder,
+    val tallyAccent: Color = StudioPrimary,
+    val videoTrack: Color = StudioVideoBlue,
+    val pipTrack: Color = StudioPipCoral,
+    val textTrack: Color = StudioTextIndigo,
+    val audioTrack: Color = StudioAudioEmerald,
+    val keyframeAccent: Color = StudioAccentAmber,
+    val textPrimary: Color = StudioTextPrimary,
+    val textSecondary: Color = StudioTextSecondary,
+    val danger: Color = StudioDanger,
+    val hudScrim: Color = StudioHudScrim,
+    val safeZone: Color = StudioSafeZoneOverlay
+)
+
+val LocalStudioColors = staticCompositionLocalOf { StudioColors() }
+
+val DisplayFontFamily = FontFamily(
+    Font(R.font.space_grotesk, FontWeight.Normal),
+    Font(R.font.space_grotesk, FontWeight.Medium),
+    Font(R.font.space_grotesk, FontWeight.SemiBold),
+    Font(R.font.space_grotesk, FontWeight.Bold)
+)
+val BodyFontFamily = FontFamily(
+    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
+    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
+    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
+    Font(R.font.plus_jakarta_sans, FontWeight.Bold)
+)
+val MonoFontFamily = FontFamily(
+    Font(R.font.jetbrains_mono, FontWeight.Normal),
+    Font(R.font.jetbrains_mono, FontWeight.Medium),
+    Font(R.font.jetbrains_mono, FontWeight.SemiBold),
+    Font(R.font.jetbrains_mono, FontWeight.Bold)
+)
 val PlayfairFontFamily = FontFamily(Font(R.font.playfair_display, FontWeight.Normal))
 val BebasFontFamily = FontFamily(Font(R.font.bebas_neue, FontWeight.Normal))
 
@@ -44,11 +96,11 @@ fun composeFontFamily(fontIndex: Int): FontFamily = when (fontIndex) {
 
 private val StudioColorScheme = darkColorScheme(
     primary = StudioPrimary,
-    onPrimary = Color(0xFF061028),
+    onPrimary = Color(0xFF1F0A05),
     primaryContainer = StudioPrimaryContainer,
-    onPrimaryContainer = Color(0xFFD8E4FF),
+    onPrimaryContainer = Color(0xFFFFD8CE),
     secondary = StudioAccentAmber,
-    onSecondary = Color(0xFF211400),
+    onSecondary = Color(0xFF001F24),
     tertiary = StudioPipCoral,
     onTertiary = Color.White,
     background = StudioBg,
@@ -75,7 +127,7 @@ private val StudioTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
         lineHeight = 20.sp,
-        letterSpacing = (-0.1).sp
+        letterSpacing = (-0.15).sp
     ),
     bodyMedium = TextStyle(
         fontFamily = BodyFontFamily,
@@ -93,21 +145,25 @@ private val StudioTypography = Typography(
         fontFamily = BodyFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
-        lineHeight = 14.sp
+        lineHeight = 14.sp,
+        letterSpacing = 0.2.sp
     ),
     labelSmall = TextStyle(
         fontFamily = MonoFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 10.sp,
-        lineHeight = 13.sp
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        fontFeatureSettings = "tnum"
     )
 )
 
 @Composable
 fun VideoEditorTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = StudioColorScheme,
-        typography = StudioTypography,
-        content = content
-    )
+    CompositionLocalProvider(LocalStudioColors provides StudioColors()) {
+        MaterialTheme(
+            colorScheme = StudioColorScheme,
+            typography = StudioTypography,
+            content = content
+        )
+    }
 }

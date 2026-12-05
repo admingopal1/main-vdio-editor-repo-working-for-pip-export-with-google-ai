@@ -498,7 +498,10 @@ data class ProjectSnapshot(
     val markers: List<TimelineMarker> = emptyList(),
     val aspect: Aspect,
     val fill: Boolean,
-    val canvasBackground: CanvasBackground = CanvasBackground()
+    val canvasBackground: CanvasBackground = CanvasBackground(),
+    val selectedId: Long? = null,
+    val selectedPipId: Long? = null,
+    val selectedLayerId: Long? = null
 )
 
 data class ExportValidationResult(

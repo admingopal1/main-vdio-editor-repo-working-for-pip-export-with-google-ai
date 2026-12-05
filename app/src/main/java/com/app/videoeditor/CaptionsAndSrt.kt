@@ -313,24 +313,42 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
     val isWordAnimated = forExport && words.size > 1 &&
         (layer.template == CaptionTemplate.KaraokeHighlight || layer.anim == TextAnim.Typewriter)
 
-    val staticBmp by lazy { CaptionBitmapFactory.render(ctx, layer, -1) }
+    var staticBmp: Bitmap? = null
     var lastWordIdx = Int.MIN_VALUE
     var cachedWordBmp: Bitmap? = null
+    var prevWordBmp: Bitmap? = null
     var baseTs = -1L
 
     return object : BitmapOverlay() {
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
-            if (!isWordAnimated) return staticBmp
+            if (!isWordAnimated) {
+                val existing = staticBmp
+                if (existing != null && !existing.isRecycled) return existing
+                return CaptionBitmapFactory.render(ctx, layer, -1).also { staticBmp = it }
+            }
             if (baseTs < 0L) baseTs = presentationTimeUs
             val rel = (presentationTimeUs - baseTs).coerceAtLeast(0L)
             val span = (endUs - startUs).coerceAtLeast(1L)
             val localFrac = ((rel - startUs).toFloat() / span).coerceIn(0f, 1f)
             val wordIdx = words.indexOfLast { it.startFrac <= localFrac }.coerceIn(0, words.lastIndex)
-            if (wordIdx != lastWordIdx || cachedWordBmp == null) {
+            if (wordIdx != lastWordIdx || cachedWordBmp == null || cachedWordBmp?.isRecycled == true) {
                 lastWordIdx = wordIdx
+                // Recycle the bitmap from 2 words ago (safe: GL already uploaded previous frame)
+                prevWordBmp?.let { if (!it.isRecycled && it !== cachedWordBmp) it.recycle() }
+                prevWordBmp = cachedWordBmp
                 cachedWordBmp = CaptionBitmapFactory.render(ctx, layer, wordIdx)
             }
             return cachedWordBmp!!
+        }
+
+        override fun release() {
+            super.release()
+            runCatching { staticBmp?.let { if (!it.isRecycled) it.recycle() } }
+            runCatching { cachedWordBmp?.let { if (!it.isRecycled) it.recycle() } }
+            runCatching { prevWordBmp?.let { if (!it.isRecycled) it.recycle() } }
+            staticBmp = null
+            cachedWordBmp = null
+            prevWordBmp = null
         }
 
         override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {

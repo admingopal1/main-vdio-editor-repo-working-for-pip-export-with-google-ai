@@ -91,14 +91,22 @@ private val chromaColors = listOf(
 fun f2(v: Float) = String.format(Locale.US, "%.2f", v)
 
 @Composable
-fun Slide(label: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, onChange: (Float) -> Unit) {
-    Column(Modifier.padding(vertical = 2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-            Text(shown, style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-        }
-        Slider(value = value.coerceIn(range), onValueChange = onChange, valueRange = range)
-    }
+fun Slide(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    shown: String,
+    defaultValue: Float? = null,
+    onChange: (Float) -> Unit
+) {
+    StudioPrecisionSlider(
+        label = label,
+        value = value,
+        range = range,
+        shown = shown,
+        defaultValue = defaultValue,
+        onChange = onChange
+    )
 }
 
 // =====================================================================
@@ -107,6 +115,8 @@ fun Slide(label: String, value: Float, range: ClosedFloatingPointRange<Float>, s
 @Composable
 fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
     var kfSel by remember { mutableIntStateOf(0) }
+    var pipTab by remember { mutableIntStateOf(0) }
+
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -165,110 +175,130 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
         AssistChip(onClick = { vm.deletePip(pid) }, label = { Text("Delete") }, leadingIcon = { Icon(Icons.Rounded.Delete, null, Modifier.size(14.dp), tint = StudioDanger) })
     }
 
-    Slide("Scale", pip.scale, 0.15f..1.0f, "${(pip.scale * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(scale = v) } }
-    Slide("Position X", pip.x, -0.9f..0.9f, f2(pip.x)) { v -> vm.updatePip(pid) { it.copy(x = v) } }
-    Slide("Position Y", pip.y, -0.9f..0.9f, f2(pip.y)) { v -> vm.updatePip(pid) { it.copy(y = v) } }
-    Slide("Rotation", pip.rotation, -180f..180f, "${pip.rotation.toInt()}°") { v -> vm.updatePip(pid) { it.copy(rotation = v) } }
-    Slide("Opacity", pip.opacity, 0.05f..1f, "${(pip.opacity * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(opacity = v) } }
+    Spacer(Modifier.height(6.dp))
+    StudioSegmentedTabs(
+        tabs = listOf("Layout & Trim", "Style & Key", "Audio & Motion"),
+        selectedIndex = pipTab,
+        onSelect = { pipTab = it },
+        tagPrefix = "pip_tab"
+    )
+    Spacer(Modifier.height(6.dp))
 
-    Text("Timing & Trim", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Start on timeline", pip.offsetMs / 1000f, 0f..totalSec, "${String.format(Locale.US, "%.1fs", pip.offsetMs / 1000f)}") { v ->
-        vm.updatePip(pid) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
-    }
-    if (!pip.isImage) {
-        Slide("Trim start", pip.startMs / 1000f, 0f..(srcSec - 0.5f).coerceAtLeast(0.5f), "${String.format(Locale.US, "%.1fs", pip.startMs / 1000f)}") { v ->
-            val ms = (v * 1000f).toLong()
-            vm.updatePip(pid) { it.copy(startMs = ms.coerceIn(0L, it.endMs - 300L)) }
-        }
-        Slide("Trim end", pip.endMs / 1000f, 0.5f..srcSec, "${String.format(Locale.US, "%.1fs", pip.endMs / 1000f)}") { v ->
-            val ms = (v * 1000f).toLong()
-            vm.updatePip(pid) { it.copy(endMs = ms.coerceIn(it.startMs + 300L, it.durationMs)) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Mute PiP audio", Modifier.weight(1f))
-            Switch(checked = pip.muted, onCheckedChange = { m -> vm.updatePip(pid) { it.copy(muted = m) } })
-        }
-        if (!pip.muted) {
-            Slide("PiP volume", pip.volume, 0f..2f, "${(pip.volume * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(volume = v) } }
-        }
-    }
-
-    Text("Frame Style (Border, Corners, Shadow)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Rounded corners", pip.cornerRadius, 0f..0.45f, "${(pip.cornerRadius * 100).toInt()}%") { v -> vm.updatePip(pid) { it.copy(cornerRadius = v) } }
-    Slide("Border width", pip.borderWidth, 0f..0.06f, "${(pip.borderWidth * 1000).toInt()}") { v -> vm.updatePip(pid) { it.copy(borderWidth = v) } }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        paletteColors.forEach { col ->
-            Box(
-                Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(Color(col))
-                    .border(BorderStroke(if (pip.borderColor == col) 2.5.dp else 1.dp, if (pip.borderColor == col) StudioPipCoral else StudioBorder), CircleShape)
-                    .clickable { vm.updatePip(pid) { it.copy(borderColor = col) } }
-            )
-        }
-    }
-    Text("Blend Mode", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        BlendModeType.values().forEach { bm ->
-            FilterChip(
-                selected = pip.blendMode == bm,
-                onClick = { vm.updatePip(pid) { it.copy(blendMode = bm) } },
-                label = { Text(bm.label) }
-            )
-        }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("PiP Track Visible", Modifier.weight(1f))
-        Switch(checked = pip.visible, onCheckedChange = { v -> vm.updatePip(pid) { it.copy(visible = v) } })
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Drop shadow", Modifier.weight(1f))
-        Switch(checked = pip.shadowEnabled, onCheckedChange = { s -> vm.updatePip(pid) { it.copy(shadowEnabled = s) } })
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("PiP Chroma Key (Green/Blue Screen)", Modifier.weight(1f))
-        Switch(checked = pip.chromaKeyEnabled, onCheckedChange = { ck -> vm.updatePip(pid) { it.copy(chromaKeyEnabled = ck) } })
-    }
-    if (pip.chromaKeyEnabled) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            chromaColors.forEach { (col, name) ->
-                FilterChip(
-                    selected = pip.chromaKeyColor == col,
-                    onClick = { vm.updatePip(pid) { it.copy(chromaKeyColor = col) } },
-                    label = { Text(name) }
-                )
+    when (pipTab) {
+        0 -> {
+            Slide("Scale", pip.scale, 0.15f..1.0f, "${(pip.scale * 100).toInt()}%", defaultValue = 0.36f) { v -> vm.updatePip(pid) { it.copy(scale = v) } }
+            Slide("Position X", pip.x, -0.9f..0.9f, f2(pip.x), defaultValue = 0f) { v -> vm.updatePip(pid) { it.copy(x = v) } }
+            Slide("Position Y", pip.y, -0.9f..0.9f, f2(pip.y), defaultValue = 0f) { v -> vm.updatePip(pid) { it.copy(y = v) } }
+            Slide("Rotation", pip.rotation, -180f..180f, "${pip.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updatePip(pid) { it.copy(rotation = v) } }
+            Slide("Opacity", pip.opacity, 0.05f..1f, "${(pip.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updatePip(pid) { it.copy(opacity = v) } }
+            Slide("Start on timeline", pip.offsetMs / 1000f, 0f..totalSec, "${String.format(Locale.US, "%.1fs", pip.offsetMs / 1000f)}", defaultValue = 0f) { v ->
+                vm.updatePip(pid) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
+            }
+            if (!pip.isImage) {
+                Slide("Trim start", pip.startMs / 1000f, 0f..(srcSec - 0.5f).coerceAtLeast(0.5f), "${String.format(Locale.US, "%.1fs", pip.startMs / 1000f)}", defaultValue = 0f) { v ->
+                    val ms = (v * 1000f).toLong()
+                    vm.updatePip(pid) { it.copy(startMs = ms.coerceIn(0L, it.endMs - 300L)) }
+                }
+                Slide("Trim end", pip.endMs / 1000f, 0.5f..srcSec, "${String.format(Locale.US, "%.1fs", pip.endMs / 1000f)}", defaultValue = srcSec) { v ->
+                    val ms = (v * 1000f).toLong()
+                    vm.updatePip(pid) { it.copy(endMs = ms.coerceIn(it.startMs + 300L, it.durationMs)) }
+                }
             }
         }
-        Slide("PiP Key Tolerance", pip.chromaKeyTolerance, 0.1f..0.75f, "${(pip.chromaKeyTolerance * 100).toInt()}%") { v ->
-            vm.updatePip(pid) { it.copy(chromaKeyTolerance = v) }
+        1 -> {
+            Slide("Rounded corners", pip.cornerRadius, 0f..0.45f, "${(pip.cornerRadius * 100).toInt()}%", defaultValue = 0.08f) { v -> vm.updatePip(pid) { it.copy(cornerRadius = v) } }
+            Slide("Border width", pip.borderWidth, 0f..0.06f, "${(pip.borderWidth * 1000).toInt()}", defaultValue = 0.015f) { v -> vm.updatePip(pid) { it.copy(borderWidth = v) } }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                paletteColors.forEach { col ->
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Color(col))
+                            .border(BorderStroke(if (pip.borderColor == col) 2.5.dp else 1.dp, if (pip.borderColor == col) StudioPipCoral else StudioBorder), CircleShape)
+                            .clickable { vm.updatePip(pid) { it.copy(borderColor = col) } }
+                    )
+                }
+            }
+            Text("Blend Mode", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                BlendModeType.values().forEach { bm ->
+                    FilterChip(
+                        selected = pip.blendMode == bm,
+                        onClick = { vm.updatePip(pid) { it.copy(blendMode = bm) } },
+                        label = { Text(bm.label) }
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("PiP Track Visible", Modifier.weight(1f))
+                Switch(checked = pip.visible, onCheckedChange = { v -> vm.updatePip(pid) { it.copy(visible = v) } })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Drop shadow", Modifier.weight(1f))
+                Switch(checked = pip.shadowEnabled, onCheckedChange = { s -> vm.updatePip(pid) { it.copy(shadowEnabled = s) } })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("PiP Chroma Key (Green/Blue Screen)", Modifier.weight(1f))
+                Switch(checked = pip.chromaKeyEnabled, onCheckedChange = { ck -> vm.updatePip(pid) { it.copy(chromaKeyEnabled = ck) } })
+            }
+            if (pip.chromaKeyEnabled) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    chromaColors.forEach { (col, name) ->
+                        FilterChip(
+                            selected = pip.chromaKeyColor == col,
+                            onClick = { vm.updatePip(pid) { it.copy(chromaKeyColor = col) } },
+                            label = { Text(name) }
+                        )
+                    }
+                }
+                Slide("PiP Key Tolerance", pip.chromaKeyTolerance, 0.1f..0.75f, "${(pip.chromaKeyTolerance * 100).toInt()}%", defaultValue = 0.35f) { v ->
+                    vm.updatePip(pid) { it.copy(chromaKeyTolerance = v) }
+                }
+            }
         }
-    }
-
-    Text("PiP Keyframes", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = {
-            val nextT = if (pip.keyframes.isEmpty()) 0f else minOf(1f, pip.keyframes.maxOf { it.t } + 0.33f)
-            vm.addPipKeyframe(pid, nextT)
-            kfSel = pip.keyframes.size
-        }) { Text("Add PiP Keyframe") }
-        pip.keyframes.forEachIndexed { idx, kf ->
-            FilterChip(
-                selected = idx == kfSel.coerceIn(0, pip.keyframes.lastIndex),
-                onClick = { kfSel = idx },
-                label = { Text("${(kf.t * 100).toInt()}%") }
-            )
+        else -> {
+            if (!pip.isImage) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Mute PiP audio", Modifier.weight(1f))
+                    Switch(checked = pip.muted, onCheckedChange = { m -> vm.updatePip(pid) { it.copy(muted = m) } })
+                }
+                if (!pip.muted) {
+                    Slide("PiP volume", pip.volume, 0f..2f, "${(pip.volume * 100).toInt()}%", defaultValue = 0.8f) { v -> vm.updatePip(pid) { it.copy(volume = v) } }
+                }
+            }
+            Text("PiP Keyframe Motion", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 4.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    val nextT = if (pip.keyframes.isEmpty()) 0f else minOf(1f, pip.keyframes.maxOf { it.t } + 0.33f)
+                    vm.addPipKeyframe(pid, nextT)
+                    kfSel = pip.keyframes.size
+                }) { Text("+ PiP Keyframe") }
+                pip.keyframes.forEachIndexed { idx, kf ->
+                    FilterChip(
+                        selected = idx == kfSel.coerceIn(0, pip.keyframes.lastIndex),
+                        onClick = { kfSel = idx },
+                        label = { Text("${(kf.t * 100).toInt()}%") }
+                    )
+                }
+            }
+            if (pip.keyframes.isNotEmpty()) {
+                val idx = kfSel.coerceIn(0, pip.keyframes.lastIndex)
+                val kf = pip.keyframes[idx]
+                Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(t = v) } }
+                Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(x = v) } }
+                Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(y = v) } }
+                Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(scale = v) } }
+                Slide("KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(rotation = v) } }
+                Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(opacity = v) } }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    com.app.videoeditor.Ease.values().forEach { e ->
+                        FilterChip(selected = kf.ease == e, onClick = { vm.updatePipKeyframe(pid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                    }
+                }
+                OutlinedButton(onClick = { vm.deletePipKeyframe(pid, idx); kfSel = 0 }) { Text("Delete PiP Keyframe") }
+            }
         }
-    }
-    if (pip.keyframes.isNotEmpty()) {
-        val idx = kfSel.coerceIn(0, pip.keyframes.lastIndex)
-        val kf = pip.keyframes[idx]
-        Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(t = v) } }
-        Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x)) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(x = v) } }
-        Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y)) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(y = v) } }
-        Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(scale = v) } }
-        Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%") { v -> vm.updatePipKeyframe(pid, idx) { it.copy(opacity = v) } }
-        OutlinedButton(onClick = { vm.deletePipKeyframe(pid, idx); kfSel = 0 }) { Text("Delete PiP Keyframe") }
     }
 }
 
@@ -278,73 +308,86 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
 @Composable
 fun EffectsPanel(vm: EditorViewModel, c: Clip, onImportLut: () -> Unit) {
     val id = c.id
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = onImportLut, modifier = Modifier.testTag("import_lut_button")) {
-            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(c.lutName?.let { "LUT: $it" } ?: "Import .cube LUT")
-        }
-        if (c.lutPath != null) {
-            OutlinedButton(onClick = { vm.update(id) { it.copy(lutPath = null, lutName = null) } }) { Text("Clear LUT") }
-        }
-    }
-    if (c.lutPath != null) {
-        Slide("LUT intensity", c.lutIntensity, 0f..1f, "${(c.lutIntensity * 100).toInt()}%") { v ->
-            vm.update(id) { it.copy(lutIntensity = v) }
-        }
-    }
+    var fxTab by remember { mutableIntStateOf(0) }
 
-    Slide("Blur", c.blur, 0f..1f, "${(c.blur * 100).toInt()}%") { v -> vm.update(id) { it.copy(blur = v) } }
-    Slide("Sharpen", c.sharpen, 0f..1f, "${(c.sharpen * 100).toInt()}%") { v -> vm.update(id) { it.copy(sharpen = v) } }
-    Slide("Bloom / Glow", c.glow, 0f..1f, "${(c.glow * 100).toInt()}%") { v -> vm.update(id) { it.copy(glow = v) } }
-    Slide("Vignette", c.vignette, 0f..1f, "${(c.vignette * 100).toInt()}%") { v -> vm.update(id) { it.copy(vignette = v) } }
+    StudioSegmentedTabs(
+        tabs = listOf("LUT & Optics", "Stylize FX", "Mask & Key"),
+        selectedIndex = fxTab,
+        onSelect = { fxTab = it },
+        tagPrefix = "fx_tab"
+    )
+    Spacer(Modifier.height(6.dp))
 
-    Text("Stylized & Distortion FX", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Chromatic Split (RGB)", c.chromaticAberration, 0f..1f, "${(c.chromaticAberration * 100).toInt()}%") { v ->
-        vm.update(id) { it.copy(chromaticAberration = v) }
-    }
-    Slide("Glitch Scanline", c.glitch, 0f..1f, "${(c.glitch * 100).toInt()}%") { v -> vm.update(id) { it.copy(glitch = v) } }
-    Slide("Pixelate / Mosaic", c.pixelation, 0f..1f, "${(c.pixelation * 100).toInt()}%") { v -> vm.update(id) { it.copy(pixelation = v) } }
-    Slide("Warm Light Leak", c.lightLeak, 0f..1f, "${(c.lightLeak * 100).toInt()}%") { v -> vm.update(id) { it.copy(lightLeak = v) } }
-    Slide("Posterize / Comic", c.posterize, 0f..1f, "${(c.posterize * 100).toInt()}%") { v -> vm.update(id) { it.copy(posterize = v) } }
-    Slide("Retro VHS Tape", c.vhs, 0f..1f, "${(c.vhs * 100).toInt()}%") { v -> vm.update(id) { it.copy(vhs = v) } }
-    Slide("Directional Motion Blur", c.motionBlur, 0f..1f, "${(c.motionBlur * 100).toInt()}%") { v -> vm.update(id) { it.copy(motionBlur = v) } }
-
-    Text("Masking", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        MaskShape.values().forEach { ms ->
-            FilterChip(selected = c.maskShape == ms, onClick = { vm.update(id) { it.copy(maskShape = ms) } }, label = { Text(ms.label) })
-        }
-    }
-    if (c.maskShape != MaskShape.None) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Invert Mask", Modifier.weight(1f))
-            Switch(checked = c.maskInverted, onCheckedChange = { inv -> vm.update(id) { it.copy(maskInverted = inv) } })
-        }
-        Slide("Mask feather", c.maskFeather, 0.01f..0.25f, "${(c.maskFeather * 100).toInt()}%") { v ->
-            vm.update(id) { it.copy(maskFeather = v) }
-        }
-        Slide("Mask expansion", c.maskExpansion, -0.25f..0.25f, f2(c.maskExpansion)) { v ->
-            vm.update(id) { it.copy(maskExpansion = v) }
-        }
-    }
-
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Chroma Key (Green/Blue Screen)", Modifier.weight(1f))
-        Switch(checked = c.chromaKeyEnabled, onCheckedChange = { on -> vm.update(id) { it.copy(chromaKeyEnabled = on) } })
-    }
-    if (c.chromaKeyEnabled) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            chromaColors.forEach { (col, name) ->
-                FilterChip(
-                    selected = c.chromaKeyColor == col,
-                    onClick = { vm.update(id) { it.copy(chromaKeyColor = col) } },
-                    label = { Text(name) }
-                )
+    when (fxTab) {
+        0 -> {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onImportLut, modifier = Modifier.testTag("import_lut_button")) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(c.lutName?.let { "LUT: $it" } ?: "Import .cube LUT")
+                }
+                if (c.lutPath != null) {
+                    OutlinedButton(onClick = { vm.update(id) { it.copy(lutPath = null, lutName = null) } }) { Text("Clear LUT") }
+                }
             }
+            if (c.lutPath != null) {
+                Slide("LUT intensity", c.lutIntensity, 0f..1f, "${(c.lutIntensity * 100).toInt()}%", defaultValue = 1f) { v ->
+                    vm.update(id) { it.copy(lutIntensity = v) }
+                }
+            }
+            Slide("Blur", c.blur, 0f..1f, "${(c.blur * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(blur = v) } }
+            Slide("Sharpen", c.sharpen, 0f..1f, "${(c.sharpen * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(sharpen = v) } }
+            Slide("Bloom / Glow", c.glow, 0f..1f, "${(c.glow * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(glow = v) } }
+            Slide("Vignette", c.vignette, 0f..1f, "${(c.vignette * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(vignette = v) } }
         }
-        Slide("Key tolerance", c.chromaKeyTolerance, 0.1f..0.75f, "${(c.chromaKeyTolerance * 100).toInt()}%") { v ->
-            vm.update(id) { it.copy(chromaKeyTolerance = v) }
+        1 -> {
+            Slide("Chromatic Split (RGB)", c.chromaticAberration, 0f..1f, "${(c.chromaticAberration * 100).toInt()}%", defaultValue = 0f) { v ->
+                vm.update(id) { it.copy(chromaticAberration = v) }
+            }
+            Slide("Glitch Scanline", c.glitch, 0f..1f, "${(c.glitch * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(glitch = v) } }
+            Slide("Pixelate / Mosaic", c.pixelation, 0f..1f, "${(c.pixelation * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(pixelation = v) } }
+            Slide("Warm Light Leak", c.lightLeak, 0f..1f, "${(c.lightLeak * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(lightLeak = v) } }
+            Slide("Posterize / Comic", c.posterize, 0f..1f, "${(c.posterize * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(posterize = v) } }
+            Slide("Retro VHS Tape", c.vhs, 0f..1f, "${(c.vhs * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(vhs = v) } }
+            Slide("Directional Motion Blur", c.motionBlur, 0f..1f, "${(c.motionBlur * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(motionBlur = v) } }
+        }
+        else -> {
+            Text("Masking", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MaskShape.values().forEach { ms ->
+                    FilterChip(selected = c.maskShape == ms, onClick = { vm.update(id) { it.copy(maskShape = ms) } }, label = { Text(ms.label) })
+                }
+            }
+            if (c.maskShape != MaskShape.None) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Invert Mask", Modifier.weight(1f))
+                    Switch(checked = c.maskInverted, onCheckedChange = { inv -> vm.update(id) { it.copy(maskInverted = inv) } })
+                }
+                Slide("Mask feather", c.maskFeather, 0.01f..0.25f, "${(c.maskFeather * 100).toInt()}%", defaultValue = 0.05f) { v ->
+                    vm.update(id) { it.copy(maskFeather = v) }
+                }
+                Slide("Mask expansion", c.maskExpansion, -0.25f..0.25f, f2(c.maskExpansion), defaultValue = 0f) { v ->
+                    vm.update(id) { it.copy(maskExpansion = v) }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Chroma Key (Green/Blue Screen)", Modifier.weight(1f))
+                Switch(checked = c.chromaKeyEnabled, onCheckedChange = { on -> vm.update(id) { it.copy(chromaKeyEnabled = on) } })
+            }
+            if (c.chromaKeyEnabled) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    chromaColors.forEach { (col, name) ->
+                        FilterChip(
+                            selected = c.chromaKeyColor == col,
+                            onClick = { vm.update(id) { it.copy(chromaKeyColor = col) } },
+                            label = { Text(name) }
+                        )
+                    }
+                }
+                Slide("Key tolerance", c.chromaKeyTolerance, 0.1f..0.75f, "${(c.chromaKeyTolerance * 100).toInt()}%", defaultValue = 0.35f) { v ->
+                    vm.update(id) { it.copy(chromaKeyTolerance = v) }
+                }
+            }
         }
     }
 }
@@ -363,6 +406,7 @@ fun TextAndCaptionsPanel(
 ) {
     val sel = c.layers.firstOrNull { it.id == vm.selectedLayerId }
     var textKfSel by remember { mutableIntStateOf(0) }
+    var textTab by remember { mutableIntStateOf(0) }
 
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
@@ -389,36 +433,6 @@ fun TextAndCaptionsPanel(
         )
     }
 
-    Text("Animated Title Presets", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TitlePreset.values().forEach { preset ->
-            AssistChip(
-                onClick = { vm.addTitlePreset(preset) },
-                label = { Text(preset.label) },
-                modifier = Modifier.testTag("title_preset_${preset.name}")
-            )
-        }
-    }
-
-    Text("Dictation Language", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, modifier = Modifier.padding(top = 4.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf(
-            "en-US" to "EN",
-            "es-ES" to "ES",
-            "fr-FR" to "FR",
-            "de-DE" to "DE",
-            "hi-IN" to "HI",
-            "ja-JP" to "JA",
-            "pt-BR" to "PT"
-        ).forEach { (tag, code) ->
-            FilterChip(
-                selected = vm.speechLanguageTag == tag,
-                onClick = { vm.speechLanguageTag = tag },
-                label = { Text(code) }
-            )
-        }
-    }
-
     if (c.layers.isNotEmpty()) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             c.layers.forEach { l ->
@@ -431,135 +445,187 @@ fun TextAndCaptionsPanel(
         }
     }
 
+    Spacer(Modifier.height(6.dp))
+    StudioSegmentedTabs(
+        tabs = listOf("Content", "Style", "Font & FX", "Motion"),
+        selectedIndex = textTab,
+        onSelect = { textTab = it },
+        tagPrefix = "text_tab"
+    )
+    Spacer(Modifier.height(6.dp))
+
+    if (textTab == 0) {
+        Text("Animated Title Presets", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            TitlePreset.values().forEach { preset ->
+                AssistChip(
+                    onClick = { vm.addTitlePreset(preset) },
+                    label = { Text(preset.label) },
+                    modifier = Modifier.testTag("title_preset_${preset.name}")
+                )
+            }
+        }
+        Text("Dictation Language", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, modifier = Modifier.padding(top = 4.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(
+                "en-US" to "EN",
+                "es-ES" to "ES",
+                "fr-FR" to "FR",
+                "de-DE" to "DE",
+                "hi-IN" to "HI",
+                "ja-JP" to "JA",
+                "pt-BR" to "PT"
+            ).forEach { (tag, code) ->
+                FilterChip(
+                    selected = vm.speechLanguageTag == tag,
+                    onClick = { vm.speechLanguageTag = tag },
+                    label = { Text(code) }
+                )
+            }
+        }
+    }
+
     if (sel == null) {
         Text("Add text, pick a one-tap animated Title Preset, dictate speech captions, or import an .srt file.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
         return
     }
     val lid = sel.id
-    OutlinedTextField(
-        value = sel.text,
-        onValueChange = { t -> vm.updateLayer(lid) { it.copy(text = t) } },
-        label = { Text("Caption / Text") },
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        singleLine = false,
-        maxLines = 2
-    )
-
-    Text("Caption template", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        CaptionTemplate.values().forEach { tpl ->
-            FilterChip(selected = sel.template == tpl, onClick = { vm.updateLayer(lid) { it.copy(template = tpl) } }, label = { Text(tpl.label) })
-        }
-    }
-
-    Slide("Size", sel.scale, 0.3f..3.5f, "${String.format(Locale.US, "%.1f", sel.scale)}x") { v -> vm.updateLayer(lid) { it.copy(scale = v) } }
-    Slide("Horizontal X", sel.x, -0.9f..0.9f, f2(sel.x)) { v -> vm.updateLayer(lid) { it.copy(x = v) } }
-    Slide("Vertical Y", sel.y, -0.9f..0.9f, f2(sel.y)) { v -> vm.updateLayer(lid) { it.copy(y = v) } }
-    Slide("Rotation", sel.rotation, -180f..180f, "${sel.rotation.toInt()}°") { v -> vm.updateLayer(lid) { it.copy(rotation = v) } }
-    Slide("Letter spacing", sel.letterSpacing, -0.05f..0.35f, "${f2(sel.letterSpacing)} em") { v -> vm.updateLayer(lid) { it.copy(letterSpacing = v) } }
-    Slide("Line spacing", sel.lineSpacing, 0.9f..2.0f, "${f2(sel.lineSpacing)}x") { v -> vm.updateLayer(lid) { it.copy(lineSpacing = v) } }
-    Slide("Outline width", sel.outlineWidth, 0f..10f, "${sel.outlineWidth.toInt()} px") { v -> vm.updateLayer(lid) { it.copy(outlineWidth = v) } }
-
-    Text("Alignment", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf(0 to "Left", 1 to "Center", 2 to "Right").forEach { (idx, lbl) ->
-            FilterChip(selected = sel.alignment == idx, onClick = { vm.updateLayer(lid) { it.copy(alignment = idx) } }, label = { Text(lbl) })
-        }
-    }
-
     val secs = c.outputMs / 1000f
-    Slide("Show from", sel.startFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.startFrac * secs)}") { v ->
-        vm.updateLayer(lid) { it.copy(startFrac = minOf(v, it.endFrac - 0.05f).coerceAtLeast(0f)) }
-    }
-    Slide("Show until", sel.endFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.endFrac * secs)}") { v ->
-        vm.updateLayer(lid) { it.copy(endFrac = maxOf(v, it.startFrac + 0.05f).coerceAtMost(1f)) }
-    }
 
-    Text("Entry Animation", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, modifier = Modifier.padding(top = 4.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextAnim.values().forEach { a ->
-            FilterChip(selected = sel.anim == a, onClick = { vm.updateLayer(lid) { it.copy(anim = a) } }, label = { Text(a.label) })
-        }
-    }
-    Spacer(Modifier.height(4.dp))
-    Text("Text Color", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        paletteColors.forEach { col ->
-            Box(
-                Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(Color(col))
-                    .border(BorderStroke(if (sel.color == col) 2.5.dp else 1.dp, if (sel.color == col) StudioPrimary else StudioBorder), CircleShape)
-                    .clickable { vm.updateLayer(lid) { it.copy(color = col) } }
+    when (textTab) {
+        0 -> {
+            OutlinedTextField(
+                value = sel.text,
+                onValueChange = { t -> vm.updateLayer(lid) { it.copy(text = t) } },
+                label = { Text("Caption / Text") },
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                singleLine = false,
+                maxLines = 2
             )
+            Text("Caption template", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CaptionTemplate.values().forEach { tpl ->
+                    FilterChip(selected = sel.template == tpl, onClick = { vm.updateLayer(lid) { it.copy(template = tpl) } }, label = { Text(tpl.label) })
+                }
+            }
+            Slide("Show from", sel.startFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.startFrac * secs)}", defaultValue = 0f) { v ->
+                vm.updateLayer(lid) { it.copy(startFrac = minOf(v, it.endFrac - 0.05f).coerceAtLeast(0f)) }
+            }
+            Slide("Show until", sel.endFrac, 0f..1f, "${String.format(Locale.US, "%.1fs", sel.endFrac * secs)}", defaultValue = 1f) { v ->
+                vm.updateLayer(lid) { it.copy(endFrac = maxOf(v, it.startFrac + 0.05f).coerceAtMost(1f)) }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { vm.deleteLayer(lid) }) { Text("Delete layer") }
+        }
+        1 -> {
+            Slide("Size", sel.scale, 0.3f..3.5f, "${String.format(Locale.US, "%.1f", sel.scale)}x", defaultValue = 1f) { v -> vm.updateLayer(lid) { it.copy(scale = v) } }
+            Slide("Horizontal X", sel.x, -0.9f..0.9f, f2(sel.x), defaultValue = 0f) { v -> vm.updateLayer(lid) { it.copy(x = v) } }
+            Slide("Vertical Y", sel.y, -0.9f..0.9f, f2(sel.y), defaultValue = 0f) { v -> vm.updateLayer(lid) { it.copy(y = v) } }
+            Slide("Rotation", sel.rotation, -180f..180f, "${sel.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateLayer(lid) { it.copy(rotation = v) } }
+            Slide("Letter spacing", sel.letterSpacing, -0.05f..0.35f, "${f2(sel.letterSpacing)} em", defaultValue = 0f) { v -> vm.updateLayer(lid) { it.copy(letterSpacing = v) } }
+            Slide("Line spacing", sel.lineSpacing, 0.9f..2.0f, "${f2(sel.lineSpacing)}x", defaultValue = 1.2f) { v -> vm.updateLayer(lid) { it.copy(lineSpacing = v) } }
+            Slide("Outline width", sel.outlineWidth, 0f..10f, "${sel.outlineWidth.toInt()} px", defaultValue = 2f) { v -> vm.updateLayer(lid) { it.copy(outlineWidth = v) } }
+            Text("Alignment", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0 to "Left", 1 to "Center", 2 to "Right").forEach { (idx, lbl) ->
+                    FilterChip(selected = sel.alignment == idx, onClick = { vm.updateLayer(lid) { it.copy(alignment = idx) } }, label = { Text(lbl) })
+                }
+            }
+        }
+        2 -> {
+            Text("Text Color", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                paletteColors.forEach { col ->
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Color(col))
+                            .border(BorderStroke(if (sel.color == col) 2.5.dp else 1.dp, if (sel.color == col) StudioPrimary else StudioBorder), CircleShape)
+                            .clickable { vm.updateLayer(lid) { it.copy(color = col) } }
+                    )
+                }
+            }
+            Text("Gradient Fill End (optional)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(selected = sel.gradientEndColor == null, onClick = { vm.updateLayer(lid) { it.copy(gradientEndColor = null) } }, label = { Text("Solid") })
+                paletteColors.forEach { col ->
+                    Box(
+                        Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(Color(col))
+                            .border(BorderStroke(if (sel.gradientEndColor == col) 2.5.dp else 1.dp, if (sel.gradientEndColor == col) StudioAccentAmber else StudioBorder), CircleShape)
+                            .clickable { vm.updateLayer(lid) { it.copy(gradientEndColor = col) } }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = sel.bold, onClick = { vm.updateLayer(lid) { it.copy(bold = !it.bold) } }, label = { Text("Bold") })
+                FilterChip(selected = sel.background, onClick = { vm.updateLayer(lid) { it.copy(background = !it.background) } }, label = { Text("Box") })
+                FilterChip(selected = sel.shadowEnabled, onClick = { vm.updateLayer(lid) { it.copy(shadowEnabled = !it.shadowEnabled) } }, label = { Text("Shadow") })
+                FilterChip(selected = sel.glowEnabled, onClick = { vm.updateLayer(lid) { it.copy(glowEnabled = !it.glowEnabled) } }, label = { Text("Glow") })
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AssistChip(
+                    onClick = onImportFont,
+                    label = { Text(sel.customFontName?.let { "Font: $it" } ?: "Import .TTF/.OTF") },
+                    modifier = Modifier.testTag("import_font_button")
+                )
+                if (sel.customFontPath != null) {
+                    AssistChip(onClick = { vm.updateLayer(lid) { it.copy(customFontPath = null, customFontName = null) } }, label = { Text("Reset Font") })
+                }
+                FONT_LABELS.forEachIndexed { i, n ->
+                    FilterChip(
+                        selected = sel.customFontPath == null && sel.font == i,
+                        onClick = { vm.updateLayer(lid) { it.copy(font = i, customFontPath = null, customFontName = null) } },
+                        label = { Text(n) }
+                    )
+                }
+            }
+        }
+        else -> {
+            Text("Entry Animation", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextAnim.values().forEach { a ->
+                    FilterChip(selected = sel.anim == a, onClick = { vm.updateLayer(lid) { it.copy(anim = a) } }, label = { Text(a.label) })
+                }
+            }
+            Text("Text Keyframe Motion", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AssistChip(onClick = {
+                    val nextT = if (sel.keyframes.isEmpty()) 0f else minOf(1f, sel.keyframes.maxOf { it.t } + 0.33f)
+                    vm.addTextKeyframe(lid, nextT)
+                    textKfSel = sel.keyframes.size
+                }, label = { Text("+ Text KF") })
+                sel.keyframes.forEachIndexed { idx, kf ->
+                    FilterChip(
+                        selected = idx == textKfSel.coerceIn(0, sel.keyframes.lastIndex),
+                        onClick = { textKfSel = idx },
+                        label = { Text("${(kf.t * 100).toInt()}%") }
+                    )
+                }
+            }
+            if (sel.keyframes.isNotEmpty()) {
+                val idx = textKfSel.coerceIn(0, sel.keyframes.lastIndex)
+                val kf = sel.keyframes[idx]
+                Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(t = v) } }
+                Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(x = v) } }
+                Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(y = v) } }
+                Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(scale = v) } }
+                Slide("Text KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(rotation = v) } }
+                Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(opacity = v) } }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    com.app.videoeditor.Ease.values().forEach { e ->
+                        FilterChip(selected = kf.ease == e, onClick = { vm.updateTextKeyframe(lid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                    }
+                }
+                OutlinedButton(onClick = { vm.deleteTextKeyframe(lid, idx); textKfSel = 0 }) { Text("Delete Text KF") }
+            }
         }
     }
-    Text("Gradient Fill End (optional)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, modifier = Modifier.padding(top = 4.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilterChip(selected = sel.gradientEndColor == null, onClick = { vm.updateLayer(lid) { it.copy(gradientEndColor = null) } }, label = { Text("Solid") })
-        paletteColors.forEach { col ->
-            Box(
-                Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(Color(col))
-                    .border(BorderStroke(if (sel.gradientEndColor == col) 2.5.dp else 1.dp, if (sel.gradientEndColor == col) StudioAccentAmber else StudioBorder), CircleShape)
-                    .clickable { vm.updateLayer(lid) { it.copy(gradientEndColor = col) } }
-            )
-        }
-    }
-    Spacer(Modifier.height(6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FilterChip(selected = sel.bold, onClick = { vm.updateLayer(lid) { it.copy(bold = !it.bold) } }, label = { Text("Bold") })
-        FilterChip(selected = sel.background, onClick = { vm.updateLayer(lid) { it.copy(background = !it.background) } }, label = { Text("Box") })
-        FilterChip(selected = sel.shadowEnabled, onClick = { vm.updateLayer(lid) { it.copy(shadowEnabled = !it.shadowEnabled) } }, label = { Text("Shadow") })
-        FilterChip(selected = sel.glowEnabled, onClick = { vm.updateLayer(lid) { it.copy(glowEnabled = !it.glowEnabled) } }, label = { Text("Glow") })
-        AssistChip(
-            onClick = onImportFont,
-            label = { Text(sel.customFontName?.let { "Font: $it" } ?: "Import .TTF/.OTF") },
-            modifier = Modifier.testTag("import_font_button")
-        )
-        if (sel.customFontPath != null) {
-            AssistChip(onClick = { vm.updateLayer(lid) { it.copy(customFontPath = null, customFontName = null) } }, label = { Text("Reset Font") })
-        }
-        FONT_LABELS.forEachIndexed { i, n ->
-            FilterChip(
-                selected = sel.customFontPath == null && sel.font == i,
-                onClick = { vm.updateLayer(lid) { it.copy(font = i, customFontPath = null, customFontName = null) } },
-                label = { Text(n) }
-            )
-        }
-    }
-
-    Text("Text Keyframe Motion", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        AssistChip(onClick = {
-            val nextT = if (sel.keyframes.isEmpty()) 0f else minOf(1f, sel.keyframes.maxOf { it.t } + 0.33f)
-            vm.addTextKeyframe(lid, nextT)
-            textKfSel = sel.keyframes.size
-        }, label = { Text("+ Text KF") })
-        sel.keyframes.forEachIndexed { idx, kf ->
-            FilterChip(
-                selected = idx == textKfSel.coerceIn(0, sel.keyframes.lastIndex),
-                onClick = { textKfSel = idx },
-                label = { Text("${(kf.t * 100).toInt()}%") }
-            )
-        }
-    }
-    if (sel.keyframes.isNotEmpty()) {
-        val idx = textKfSel.coerceIn(0, sel.keyframes.lastIndex)
-        val kf = sel.keyframes[idx]
-        Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%") { v -> vm.updateTextKeyframe(lid, idx) { it.copy(t = v) } }
-        Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x)) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(x = v) } }
-        Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y)) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(y = v) } }
-        Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x") { v -> vm.updateTextKeyframe(lid, idx) { it.copy(scale = v) } }
-        Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%") { v -> vm.updateTextKeyframe(lid, idx) { it.copy(opacity = v) } }
-        OutlinedButton(onClick = { vm.deleteTextKeyframe(lid, idx); textKfSel = 0 }) { Text("Delete Text KF") }
-    }
-
-    Spacer(Modifier.height(6.dp))
-    OutlinedButton(onClick = { vm.deleteLayer(lid) }) { Text("Delete layer") }
 }
 
 // =====================================================================
@@ -567,6 +633,9 @@ fun TextAndCaptionsPanel(
 // =====================================================================
 @Composable
 fun AudioStudioPanel(vm: EditorViewModel, pickAudio: () -> Unit, record: () -> Unit) {
+    var selectedTrackIdx by remember { mutableIntStateOf(0) }
+    var audioTab by remember { mutableIntStateOf(0) }
+
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -605,84 +674,117 @@ fun AudioStudioPanel(vm: EditorViewModel, pickAudio: () -> Unit, record: () -> U
         }
     }
 
-    val total = (vm.totalMs / 1000f).coerceAtLeast(1f)
-    vm.audioTracks.forEach { t ->
-        val dur = (vm.waves[t.uri.toString()]?.size ?: 0) * 0.1f
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(StudioSurfaceElevated)
-                .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
-                .padding(12.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    (if (t.isVoiceover) "[Voice] " else "") + t.name,
-                    Modifier.weight(1f),
-                    maxLines = 1,
-                    fontWeight = FontWeight.SemiBold
-                )
-                FilterChip(selected = t.muted, onClick = { vm.updateAudio(t.id) { it.copy(muted = !it.muted) } }, label = { Text("M") })
-                Spacer(Modifier.width(4.dp))
-                FilterChip(selected = t.solo, onClick = { vm.updateAudio(t.id) { it.copy(solo = !it.solo) } }, label = { Text("S") })
-                TextButton(onClick = { vm.removeAudio(t.id) }) { Text("Remove", color = StudioDanger) }
-            }
-            Slide("Volume", t.volume, 0f..2f, "${(t.volume * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(volume = v) } }
-            Slide("Starts at", t.offsetMs / 1000f, 0f..total, "${String.format(Locale.US, "%.1fs", t.offsetMs / 1000f)}") { v ->
-                vm.updateAudio(t.id) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
-            }
-            Slide("Sync Delay Nudge", t.delayMs.toFloat(), -500f..500f, "${t.delayMs} ms") { v ->
-                vm.updateAudio(t.id) { it.copy(delayMs = (v / 10f).toLong() * 10L) }
-            }
-            if (dur > 2f) {
-                Slide("Trim start", t.trimStartMs / 1000f, 0f..(dur - 1f), "${String.format(Locale.US, "%.1fs", t.trimStartMs / 1000f)}") { v ->
-                    vm.updateAudio(t.id) { it.copy(trimStartMs = (v * 10).toLong() * 100L) }
-                }
-            }
-            Slide("Fade in", t.fadeInMs.toFloat(), 0f..3000f, "${t.fadeInMs} ms") { v -> vm.updateAudio(t.id) { it.copy(fadeInMs = (v / 50f).toLong() * 50L) } }
-            Slide("Fade out / Crossfade", t.fadeOutMs.toFloat(), 0f..3000f, "${t.fadeOutMs} ms") { v -> vm.updateAudio(t.id) { it.copy(fadeOutMs = (v / 50f).toLong() * 50L) } }
-            Slide("Pitch Shift", t.pitch, 0.5f..2.0f, "${f2(t.pitch)}x") { v -> vm.updateAudio(t.id) { it.copy(pitch = v) } }
-            Slide("Audio Speed", t.speed, 0.5f..2.0f, "${f2(t.speed)}x") { v -> vm.updateAudio(t.id) { it.copy(speed = v) } }
-            Slide("Stereo Pan (L / R)", t.pan, -1f..1f, if (kotlin.math.abs(t.pan) < 0.05f) "Center" else f2(t.pan)) { v -> vm.updateAudio(t.id) { it.copy(pan = v) } }
-            Slide("Dynamics Compressor", t.compressorAmount, 0f..1f, "${(t.compressorAmount * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(compressorAmount = v) } }
-            Slide("Studio Reverb", t.reverbAmount, 0f..0.85f, "${(t.reverbAmount * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(reverbAmount = v) } }
-            Slide("Echo / Delay", t.echoAmount, 0f..0.85f, "${(t.echoAmount * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(echoAmount = v) } }
-            Slide("Noise reduction", t.noiseReduction, 0f..1f, "${(t.noiseReduction * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(noiseReduction = v) } }
-            if (!t.isVoiceover) {
-                Slide("Auto-duck under voice", t.duckingAmount, 0f..0.85f, "${(t.duckingAmount * 100).toInt()}%") { v -> vm.updateAudio(t.id) { it.copy(duckingAmount = v) } }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Voice enhancement (EQ + limiter)", Modifier.weight(1f))
-                Switch(checked = t.voiceEnhance, onCheckedChange = { ve -> vm.updateAudio(t.id) { it.copy(voiceEnhance = ve) } })
-            }
-            Slide("EQ Bass (120Hz)", t.eqBassDb, -12f..12f, "${t.eqBassDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqBassDb = v) } }
-            Slide("EQ Mid (1kHz)", t.eqMidDb, -12f..12f, "${t.eqMidDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqMidDb = v) } }
-            Slide("EQ Treble (6kHz)", t.eqTrebleDb, -12f..12f, "${t.eqTrebleDb.toInt()} dB") { v -> vm.updateAudio(t.id) { it.copy(eqTrebleDb = v) } }
+    if (vm.audioTracks.isEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        Text("No audio tracks yet. Add up to 8 independent music, built-in SFX, or voiceover tracks with live preview.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+        return
+    }
 
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AssistChip(
-                    onClick = {
-                        val frac = (vm.currentProjectCursorMs().toFloat() / vm.totalMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-                        vm.addAudioVolumePoint(t.id, frac, t.volume)
-                    },
-                    label = { Text("+ Volume Key (${t.volumePoints.size})") }
+    val safeIdx = selectedTrackIdx.coerceIn(0, vm.audioTracks.lastIndex)
+    if (vm.audioTracks.size > 1) {
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            vm.audioTracks.forEachIndexed { i, tr ->
+                FilterChip(
+                    selected = i == safeIdx,
+                    onClick = { selectedTrackIdx = i },
+                    label = { Text((if (tr.isVoiceover) "VO: " else "") + tr.name.take(14)) }
                 )
-                if (t.volumePoints.isNotEmpty()) {
-                    AssistChip(onClick = { vm.updateAudio(t.id) { it.copy(volumePoints = emptyList()) } }, label = { Text("Clear automation") })
-                }
-            }
-            if (t.offsetMs == 0L) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Loop track", Modifier.weight(1f))
-                    Switch(checked = t.loop, onCheckedChange = { l -> vm.updateAudio(t.id) { it.copy(loop = l) } })
-                }
             }
         }
     }
-    if (vm.audioTracks.isEmpty()) {
-        Text("No audio tracks yet. Add up to 8 independent music, built-in SFX, or voiceover tracks with live preview.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+
+    val t = vm.audioTracks[safeIdx]
+    val total = (vm.totalMs / 1000f).coerceAtLeast(1f)
+    val dur = (vm.waves[t.uri.toString()]?.size ?: 0) * 0.1f
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurfaceElevated)
+            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                (if (t.isVoiceover) "[Voice] " else "") + t.name,
+                Modifier.weight(1f),
+                maxLines = 1,
+                fontWeight = FontWeight.SemiBold
+            )
+            FilterChip(selected = t.muted, onClick = { vm.updateAudio(t.id) { it.copy(muted = !it.muted) } }, label = { Text("M") })
+            Spacer(Modifier.width(4.dp))
+            FilterChip(selected = t.solo, onClick = { vm.updateAudio(t.id) { it.copy(solo = !it.solo) } }, label = { Text("S") })
+            TextButton(onClick = { vm.removeAudio(t.id); selectedTrackIdx = 0 }) { Text("Remove", color = StudioDanger) }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        StudioSegmentedTabs(
+            tabs = listOf("Mix & Timing", "Voice & EQ", "FX & Auto"),
+            selectedIndex = audioTab,
+            onSelect = { audioTab = it },
+            tagPrefix = "audio_tab"
+        )
+        Spacer(Modifier.height(6.dp))
+
+        when (audioTab) {
+            0 -> {
+                Slide("Volume", t.volume, 0f..2f, "${(t.volume * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateAudio(t.id) { it.copy(volume = v) } }
+                Slide("Starts at", t.offsetMs / 1000f, 0f..total, "${String.format(Locale.US, "%.1fs", t.offsetMs / 1000f)}", defaultValue = 0f) { v ->
+                    vm.updateAudio(t.id) { it.copy(offsetMs = vm.snapTimelineMs((v * 1000f).toLong())) }
+                }
+                Slide("Sync Delay Nudge", t.delayMs.toFloat(), -500f..500f, "${t.delayMs} ms", defaultValue = 0f) { v ->
+                    vm.updateAudio(t.id) { it.copy(delayMs = (v / 10f).toLong() * 10L) }
+                }
+                if (dur > 2f) {
+                    Slide("Trim start", t.trimStartMs / 1000f, 0f..(dur - 1f), "${String.format(Locale.US, "%.1fs", t.trimStartMs / 1000f)}", defaultValue = 0f) { v ->
+                        vm.updateAudio(t.id) { it.copy(trimStartMs = (v * 10).toLong() * 100L) }
+                    }
+                }
+                Slide("Fade in", t.fadeInMs.toFloat(), 0f..3000f, "${t.fadeInMs} ms", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(fadeInMs = (v / 50f).toLong() * 50L) } }
+                Slide("Fade out / Crossfade", t.fadeOutMs.toFloat(), 0f..3000f, "${t.fadeOutMs} ms", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(fadeOutMs = (v / 50f).toLong() * 50L) } }
+                Slide("Stereo Pan (L / R)", t.pan, -1f..1f, if (kotlin.math.abs(t.pan) < 0.05f) "Center" else f2(t.pan), defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(pan = v) } }
+                if (t.offsetMs == 0L) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Loop track", Modifier.weight(1f))
+                        Switch(checked = t.loop, onCheckedChange = { l -> vm.updateAudio(t.id) { it.copy(loop = l) } })
+                    }
+                }
+            }
+            1 -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Voice enhancement (EQ + limiter)", Modifier.weight(1f))
+                    Switch(checked = t.voiceEnhance, onCheckedChange = { ve -> vm.updateAudio(t.id) { it.copy(voiceEnhance = ve) } })
+                }
+                Slide("Noise reduction", t.noiseReduction, 0f..1f, "${(t.noiseReduction * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(noiseReduction = v) } }
+                if (!t.isVoiceover) {
+                    Slide("Auto-duck under voice", t.duckingAmount, 0f..0.85f, "${(t.duckingAmount * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(duckingAmount = v) } }
+                }
+                Slide("EQ Bass (120Hz)", t.eqBassDb, -12f..12f, "${t.eqBassDb.toInt()} dB", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(eqBassDb = v) } }
+                Slide("EQ Mid (1kHz)", t.eqMidDb, -12f..12f, "${t.eqMidDb.toInt()} dB", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(eqMidDb = v) } }
+                Slide("EQ Treble (6kHz)", t.eqTrebleDb, -12f..12f, "${t.eqTrebleDb.toInt()} dB", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(eqTrebleDb = v) } }
+            }
+            else -> {
+                Slide("Pitch Shift", t.pitch, 0.5f..2.0f, "${f2(t.pitch)}x", defaultValue = 1f) { v -> vm.updateAudio(t.id) { it.copy(pitch = v) } }
+                Slide("Audio Speed", t.speed, 0.5f..2.0f, "${f2(t.speed)}x", defaultValue = 1f) { v -> vm.updateAudio(t.id) { it.copy(speed = v) } }
+                Slide("Dynamics Compressor", t.compressorAmount, 0f..1f, "${(t.compressorAmount * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(compressorAmount = v) } }
+                Slide("Studio Reverb", t.reverbAmount, 0f..0.85f, "${(t.reverbAmount * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(reverbAmount = v) } }
+                Slide("Echo / Delay", t.echoAmount, 0f..0.85f, "${(t.echoAmount * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateAudio(t.id) { it.copy(echoAmount = v) } }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AssistChip(
+                        onClick = {
+                            val frac = (vm.currentProjectCursorMs().toFloat() / vm.totalMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                            vm.addAudioVolumePoint(t.id, frac, t.volume)
+                        },
+                        label = { Text("+ Volume Key (${t.volumePoints.size})") }
+                    )
+                    if (t.volumePoints.isNotEmpty()) {
+                        AssistChip(onClick = { vm.updateAudio(t.id) { it.copy(volumePoints = emptyList()) } }, label = { Text("Clear automation") })
+                    }
+                }
+            }
+        }
     }
 }
 

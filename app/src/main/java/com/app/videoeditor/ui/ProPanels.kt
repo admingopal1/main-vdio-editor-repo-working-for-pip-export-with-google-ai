@@ -113,6 +113,7 @@ fun ProColorGradePanel(vm: EditorViewModel, c: Clip) {
     val id = c.id
     var showSavePreset by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("") }
+    var gradeTab by remember { mutableIntStateOf(0) }
 
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
@@ -154,52 +155,72 @@ fun ProColorGradePanel(vm: EditorViewModel, c: Clip) {
         }) { Text("Reset All") }
     }
 
-    if (vm.customPresets.isNotEmpty()) {
-        Text("My Saved Looks (${vm.customPresets.size})", style = MaterialTheme.typography.labelMedium, color = StudioAccentAmber, modifier = Modifier.padding(top = 6.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            vm.customPresets.forEach { preset ->
-                AssistChip(
-                    onClick = { vm.applyCustomPreset(preset) },
-                    label = { Text(preset.name) },
-                    trailingIcon = {
-                        Text(
-                            "×",
-                            color = StudioDanger,
-                            modifier = Modifier.clickable { vm.deleteCustomPreset(preset.id) }.padding(horizontal = 4.dp)
+    Spacer(Modifier.height(6.dp))
+    StudioSegmentedTabs(
+        tabs = listOf("Tone", "Color", "RGB & Split", "Looks"),
+        selectedIndex = gradeTab,
+        onSelect = { gradeTab = it },
+        tagPrefix = "grade_tab"
+    )
+    Spacer(Modifier.height(6.dp))
+
+    when (gradeTab) {
+        0 -> {
+            Slide("Exposure", c.exposure, -1f..1f, f2(c.exposure), defaultValue = 0f) { v -> vm.update(id) { it.copy(exposure = v) } }
+            Slide("Brightness", c.brightness, -0.5f..0.5f, f2(c.brightness), defaultValue = 0f) { v -> vm.update(id) { it.copy(brightness = v) } }
+            Slide("Contrast", c.contrast, -0.5f..0.5f, f2(c.contrast), defaultValue = 0f) { v -> vm.update(id) { it.copy(contrast = v) } }
+            Slide("Highlights", c.highlights, -1f..1f, f2(c.highlights), defaultValue = 0f) { v -> vm.update(id) { it.copy(highlights = v) } }
+            Slide("Shadows", c.shadows, -1f..1f, f2(c.shadows), defaultValue = 0f) { v -> vm.update(id) { it.copy(shadows = v) } }
+            Slide("Whites", c.whites, -1f..1f, f2(c.whites), defaultValue = 0f) { v -> vm.update(id) { it.copy(whites = v) } }
+            Slide("Blacks", c.blacks, -1f..1f, f2(c.blacks), defaultValue = 0f) { v -> vm.update(id) { it.copy(blacks = v) } }
+            Slide("Gamma", c.gamma, 0.5f..2.0f, f2(c.gamma), defaultValue = 1f) { v -> vm.update(id) { it.copy(gamma = v) } }
+        }
+        1 -> {
+            Slide("Saturation", c.saturation, -1f..1f, f2(c.saturation), defaultValue = 0f) { v -> vm.update(id) { it.copy(saturation = v) } }
+            Slide("Vibrance", c.vibrance, -1f..1f, f2(c.vibrance), defaultValue = 0f) { v -> vm.update(id) { it.copy(vibrance = v) } }
+            Slide("Temperature", c.warmth, -1f..1f, f2(c.warmth), defaultValue = 0f) { v -> vm.update(id) { it.copy(warmth = v) } }
+            Slide("Tint (G / M)", c.tint, -1f..1f, f2(c.tint), defaultValue = 0f) { v -> vm.update(id) { it.copy(tint = v) } }
+            Slide("Hue Shift", c.hue, -0.5f..0.5f, f2(c.hue), defaultValue = 0f) { v -> vm.update(id) { it.copy(hue = v) } }
+            Slide("Film Grain", c.grain, 0f..1f, "${(c.grain * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(grain = v) } }
+            Slide("Faded Film", c.colorFade, 0f..1f, "${(c.colorFade * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(colorFade = v) } }
+        }
+        2 -> {
+            Text("RGB Channel Gains", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+            Slide("Red Gain", c.redGain, 0.5f..1.5f, f2(c.redGain), defaultValue = 1f) { v -> vm.update(id) { it.copy(redGain = v) } }
+            Slide("Green Gain", c.greenGain, 0.5f..1.5f, f2(c.greenGain), defaultValue = 1f) { v -> vm.update(id) { it.copy(greenGain = v) } }
+            Slide("Blue Gain", c.blueGain, 0.5f..1.5f, f2(c.blueGain), defaultValue = 1f) { v -> vm.update(id) { it.copy(blueGain = v) } }
+            Text("Split Toning (Teal ↔ Amber)", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+            Slide("Shadow Tone", c.shadowTintWarmth, -1f..1f, f2(c.shadowTintWarmth), defaultValue = 0f) { v -> vm.update(id) { it.copy(shadowTintWarmth = v) } }
+            Slide("Highlight Tone", c.highlightTintWarmth, -1f..1f, f2(c.highlightTintWarmth), defaultValue = 0f) { v -> vm.update(id) { it.copy(highlightTintWarmth = v) } }
+        }
+        else -> {
+            if (vm.customPresets.isEmpty()) {
+                Text(
+                    "No saved custom looks yet. Dial in a color grade in Tone/Color/RGB and tap Save Preset above to reuse across projects.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+            } else {
+                Text("My Saved Looks (${vm.customPresets.size})", style = MaterialTheme.typography.labelMedium, color = StudioAccentAmber)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    vm.customPresets.forEach { preset ->
+                        AssistChip(
+                            onClick = { vm.applyCustomPreset(preset) },
+                            label = { Text(preset.name) },
+                            trailingIcon = {
+                                Text(
+                                    "×",
+                                    color = StudioDanger,
+                                    modifier = Modifier.clickable { vm.deleteCustomPreset(preset.id) }.padding(horizontal = 4.dp)
+                                )
+                            }
                         )
                     }
-                )
+                }
             }
         }
     }
-
-    Text("Tone & Exposure", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Exposure", c.exposure, -1f..1f, f2(c.exposure)) { v -> vm.update(id) { it.copy(exposure = v) } }
-    Slide("Brightness", c.brightness, -0.5f..0.5f, f2(c.brightness)) { v -> vm.update(id) { it.copy(brightness = v) } }
-    Slide("Contrast", c.contrast, -0.5f..0.5f, f2(c.contrast)) { v -> vm.update(id) { it.copy(contrast = v) } }
-    Slide("Highlights", c.highlights, -1f..1f, f2(c.highlights)) { v -> vm.update(id) { it.copy(highlights = v) } }
-    Slide("Shadows", c.shadows, -1f..1f, f2(c.shadows)) { v -> vm.update(id) { it.copy(shadows = v) } }
-    Slide("Whites", c.whites, -1f..1f, f2(c.whites)) { v -> vm.update(id) { it.copy(whites = v) } }
-    Slide("Blacks", c.blacks, -1f..1f, f2(c.blacks)) { v -> vm.update(id) { it.copy(blacks = v) } }
-    Slide("Gamma", c.gamma, 0.5f..2.0f, f2(c.gamma)) { v -> vm.update(id) { it.copy(gamma = v) } }
-
-    Text("RGB Channel Balance", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Red Gain", c.redGain, 0.5f..1.5f, f2(c.redGain)) { v -> vm.update(id) { it.copy(redGain = v) } }
-    Slide("Green Gain", c.greenGain, 0.5f..1.5f, f2(c.greenGain)) { v -> vm.update(id) { it.copy(greenGain = v) } }
-    Slide("Blue Gain", c.blueGain, 0.5f..1.5f, f2(c.blueGain)) { v -> vm.update(id) { it.copy(blueGain = v) } }
-
-    Text("Split Toning (Teal ↔ Amber)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Shadow Tone", c.shadowTintWarmth, -1f..1f, f2(c.shadowTintWarmth)) { v -> vm.update(id) { it.copy(shadowTintWarmth = v) } }
-    Slide("Highlight Tone", c.highlightTintWarmth, -1f..1f, f2(c.highlightTintWarmth)) { v -> vm.update(id) { it.copy(highlightTintWarmth = v) } }
-
-    Text("Color & Film", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
-    Slide("Saturation", c.saturation, -1f..1f, f2(c.saturation)) { v -> vm.update(id) { it.copy(saturation = v) } }
-    Slide("Vibrance", c.vibrance, -1f..1f, f2(c.vibrance)) { v -> vm.update(id) { it.copy(vibrance = v) } }
-    Slide("Temperature", c.warmth, -1f..1f, f2(c.warmth)) { v -> vm.update(id) { it.copy(warmth = v) } }
-    Slide("Tint (G / M)", c.tint, -1f..1f, f2(c.tint)) { v -> vm.update(id) { it.copy(tint = v) } }
-    Slide("Hue shift", c.hue, -0.5f..0.5f, f2(c.hue)) { v -> vm.update(id) { it.copy(hue = v) } }
-    Slide("Film Grain", c.grain, 0f..1f, "${(c.grain * 100).toInt()}%") { v -> vm.update(id) { it.copy(grain = v) } }
-    Slide("Faded Film", c.colorFade, 0f..1f, "${(c.colorFade * 100).toInt()}%") { v -> vm.update(id) { it.copy(colorFade = v) } }
 
     if (showSavePreset) {
         AlertDialog(

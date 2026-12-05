@@ -6,7 +6,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.os.Build
 import android.speech.RecognizerIntent
 import android.widget.Toast
@@ -14,7 +13,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,10 +29,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -88,11 +90,27 @@ fun fmt(ms: Long): String {
 }
 
 @Composable
+private fun toolAccentColor(tool: Tool): Color {
+    val colors = LocalStudioColors.current
+    return when (tool) {
+        Tool.Pip -> colors.pipTrack
+        Tool.Audio, Tool.Volume -> colors.audioTrack
+        Tool.Text, Tool.Stickers -> colors.textTrack
+        Tool.Keyframes, Tool.Effects, Tool.SmartAi -> colors.keyframeAccent
+        Tool.Adjust, Tool.Filters, Tool.Canvas -> colors.tallyAccent
+        else -> colors.videoTrack
+    }
+}
+
+@Composable
 fun EditorScreen(vm: EditorViewModel) {
+    val colors = LocalStudioColors.current
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var tool by remember { mutableStateOf<Tool?>(null) }
-    var dpPerSec by remember { mutableFloatStateOf(42f) }
+    var activeCategory by remember { mutableStateOf<DockCategory?>(null) }
+    var inspectorDetent by remember { mutableStateOf(InspectorDetent.Standard) }
+    var dpPerSec by remember { mutableFloatStateOf(44f) }
     var showProjects by remember { mutableStateOf(false) }
     var showMediaHub by remember { mutableStateOf(false) }
     var showMissingDialog by remember { mutableStateOf(false) }
@@ -100,42 +118,62 @@ fun EditorScreen(vm: EditorViewModel) {
     var pendingRelink by remember { mutableStateOf<MissingMediaRef?>(null) }
     var kfSel by remember { mutableIntStateOf(0) }
     val clip = vm.selected
-    var pos by remember { mutableLongStateOf(0L) }
-    var projPos by remember { mutableLongStateOf(0L) }
-    var playing by remember { mutableStateOf(false) }
     val view = LocalView.current
 
-    BackHandler(enabled = tool != null || showProjects || showMediaHub || showMissingDialog || multiSelectMode) {
+    BackHandler(
+        enabled = tool != null || activeCategory != null || showProjects || showMediaHub || showMissingDialog || multiSelectMode
+    ) {
         when {
             showMissingDialog -> showMissingDialog = false
             showMediaHub -> showMediaHub = false
             showProjects -> showProjects = false
             multiSelectMode -> { multiSelectMode = false; vm.clearMultiSelection() }
             tool != null -> tool = null
+            activeCategory != null -> activeCategory = null
         }
     }
 
-    LaunchedEffect(Unit) {
+    // Zero-idle-storm playback clock loop: ticks ONLY while actively playing.
+    // While paused, 0 ticks/sec fire and EditorScreen performs 0 idle recompositions.
+    val isPlaying = vm.playbackClock.isPlaying
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) {
+            vm.syncPlaybackClock()
+            return@LaunchedEffect
+        }
         while (true) {
-            pos = vm.player.currentPosition
-            projPos = vm.projectPositionMs()
-            playing = vm.player.isPlaying
-            val activeTimelineMs = if (vm.previewAll) projPos else vm.currentProjectCursorMs()
-            vm.syncPipPlayback(activeTimelineMs, playing)
-            vm.syncAudioPreview(activeTimelineMs, playing)
-            delay(80)
+            val posNow = vm.player.currentPosition.coerceAtLeast(0L)
+            val projNow = if (vm.previewAll) vm.projectPositionMs() else vm.currentProjectCursorMs()
+            val playingNow = vm.player.isPlaying
+            vm.playbackClock.update(posNow, projNow, playingNow)
+            vm.syncPipPlayback(projNow, playingNow)
+            vm.syncAudioPreview(projNow, playingNow)
+            if (!playingNow) break
+            delay(64)
         }
     }
-    LaunchedEffect(vm.export, playing) {
-        view.keepScreenOn = vm.export is ExportState.Running || playing
+
+    LaunchedEffect(vm.export, isPlaying) {
+        view.keepScreenOn = vm.export is ExportState.Running || isPlaying
     }
-    val kfKey = if (clip != null && clip.keyframes.isNotEmpty() && !playing) pos / 80 else -1L
-    LaunchedEffect(clip, kfKey, vm.bypassGrading) {
+
+    // Apply clip preview & paused scrub keyframe evaluation
+    LaunchedEffect(clip, vm.bypassGrading) {
         if (clip != null) {
-            delay(80)
-            val frac = if (clip.keyframes.isNotEmpty() && !playing && !clip.isImage)
-                (pos.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f) else -1f
+            delay(60)
+            val posMs = vm.playbackClock.positionMs
+            val frac = if (clip.keyframes.isNotEmpty() && !vm.playbackClock.isPlaying && !clip.isImage)
+                (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f) else -1f
             vm.applyPreview(clip, frac)
+        }
+    }
+    LaunchedEffect(clip?.id, clip?.keyframes, isPlaying) {
+        if (clip != null && clip.keyframes.isNotEmpty() && !isPlaying && !clip.isImage) {
+            snapshotFlow { vm.playbackClock.positionMs / 80L }.collect {
+                val posMs = vm.playbackClock.positionMs
+                val frac = (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+                vm.applyPreview(clip, frac)
+            }
         }
     }
     LaunchedEffect(vm.selectedPip) {
@@ -237,7 +275,7 @@ fun EditorScreen(vm: EditorViewModel) {
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .background(StudioBg)
+            .background(colors.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
@@ -255,35 +293,38 @@ fun EditorScreen(vm: EditorViewModel) {
             }
     ) {
         val isWideTablet = maxWidth >= 840.dp
+        val availableHeight = maxHeight
 
         Column(Modifier.fillMaxSize()) {
-            // ---------- Top studio bar ----------
+            // ---------- Top Obsidian Studio Bar ----------
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .background(StudioSurface)
-                    .border(0.5.dp, StudioBorder)
+                    .background(colors.chrome)
+                    .border(0.6.dp, colors.border)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Column(
                     Modifier
                         .weight(1f)
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { showProjects = true }
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                        .testTag("projects_header_button")
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .testTag("projects_header_button"),
+                    verticalArrangement = Arrangement.Center
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(vm.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Open projects", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
+                        Text(vm.projectName, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary, maxLines = 1)
+                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Open projects", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
                     }
                     Text(
                         if (vm.clips.isEmpty()) "Tap to switch projects or templates"
                         else "${vm.clips.size} clips · ${fmt(vm.totalMs)} · ${vm.quality}p · ${vm.videoCodec.label.substringBefore(' ')}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextSecondary,
+                        color = colors.textSecondary,
                         maxLines = 1
                     )
                 }
@@ -292,14 +333,14 @@ fun EditorScreen(vm: EditorViewModel) {
                         onClick = { showMissingDialog = true },
                         modifier = Modifier.testTag("missing_media_alert_button")
                     ) {
-                        Icon(Icons.Rounded.BrokenImage, contentDescription = "Relink missing media", tint = StudioPipCoral)
+                        Icon(Icons.Rounded.BrokenImage, contentDescription = "Relink missing media", tint = colors.danger)
                     }
                 }
                 IconButton(
                     onClick = { showMediaHub = true },
                     modifier = Modifier.testTag("media_hub_button")
                 ) {
-                    Icon(Icons.Rounded.PermMedia, contentDescription = "Media hub", tint = StudioTextSecondary)
+                    Icon(Icons.Rounded.PermMedia, contentDescription = "Media hub", tint = colors.textSecondary)
                 }
                 IconButton(
                     onClick = { vm.rippleEditEnabled = !vm.rippleEditEnabled },
@@ -308,7 +349,7 @@ fun EditorScreen(vm: EditorViewModel) {
                     Icon(
                         Icons.Rounded.LinearScale,
                         contentDescription = if (vm.rippleEditEnabled) "Ripple edit enabled" else "Ripple edit disabled",
-                        tint = if (vm.rippleEditEnabled) StudioAudioEmerald else StudioTextSecondary
+                        tint = if (vm.rippleEditEnabled) colors.audioTrack else colors.textSecondary
                     )
                 }
                 IconButton(
@@ -318,7 +359,7 @@ fun EditorScreen(vm: EditorViewModel) {
                     Icon(
                         Icons.Rounded.AutoFixNormal,
                         contentDescription = if (vm.magneticSnap) "Magnetic snap enabled" else "Magnetic snap disabled",
-                        tint = if (vm.magneticSnap) StudioAccentAmber else StudioTextSecondary
+                        tint = if (vm.magneticSnap) colors.keyframeAccent else colors.textSecondary
                     )
                 }
                 Button(
@@ -326,7 +367,9 @@ fun EditorScreen(vm: EditorViewModel) {
                     enabled = vm.clips.isNotEmpty(),
                     shape = RoundedCornerShape(18.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("export_button")
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .testTag("export_button")
                 ) {
                     Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
@@ -334,38 +377,59 @@ fun EditorScreen(vm: EditorViewModel) {
                 }
             }
 
-            // ---------- Preview + Tablet Two-Pane Inspector ----------
+            // ---------- Preview Stage + Canonical Tablet Docked Right Inspector ----------
             if (isWideTablet && tool != null) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    PreviewCanvas(
-                        vm = vm,
-                        clip = clip,
-                        pos = pos,
-                        projPos = projPos,
-                        modifier = Modifier.weight(1.25f).fillMaxHeight(),
-                        onAddMedia = { addMedia() },
-                        onSelectPip = { pid ->
-                            vm.selectedPipId = pid
-                            vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
-                            tool = Tool.Pip
-                        }
-                    )
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        PreviewCanvas(
+                            vm = vm,
+                            clip = clip,
+                            modifier = Modifier.weight(1f),
+                            onAddMedia = { addMedia() },
+                            onSelectPip = { pid ->
+                                vm.selectedPipId = pid
+                                vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
+                                tool = Tool.Pip
+                            }
+                        )
+                        TransportScrubBar(
+                            vm = vm,
+                            clip = clip,
+                            dpPerSec = dpPerSec,
+                            onZoomChange = { dpPerSec = it }
+                        )
+                    }
                     Column(
                         Modifier
-                            .weight(0.95f)
+                            .width(360.dp)
                             .fillMaxHeight()
-                            .background(StudioSurface)
-                            .border(0.5.dp, StudioBorder)
+                            .background(colors.chrome)
+                            .border(0.8.dp, colors.border)
+                            .testTag("tablet_inspector_rail")
                     ) {
-                        ToolInspectorHeader(tool!!, onClose = { tool = null })
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(colors.panel)
+                                .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(tool!!.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                            TextButton(onClick = { tool = null }, modifier = Modifier.testTag("close_tool_panel_button")) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.tallyAccent)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Done", color = colors.tallyAccent)
+                            }
+                        }
                         Column(
                             Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
                         ) {
                             ActiveToolPanel(
-                                vm = vm, tool = tool!!, clip = clip, pos = pos, kfSel = kfSel,
+                                vm = vm, tool = tool!!, clip = clip, kfSel = kfSel,
                                 onKfSel = { kfSel = it }, onPickPip = { addPipMedia() },
                                 onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
                                 onRecordVoice = { recordVoice() },
@@ -382,8 +446,6 @@ fun EditorScreen(vm: EditorViewModel) {
                 PreviewCanvas(
                     vm = vm,
                     clip = clip,
-                    pos = pos,
-                    projPos = projPos,
                     modifier = Modifier.weight(1f),
                     onAddMedia = { addMedia() },
                     onSelectPip = { pid ->
@@ -392,72 +454,25 @@ fun EditorScreen(vm: EditorViewModel) {
                         tool = Tool.Pip
                     }
                 )
+                TransportScrubBar(
+                    vm = vm,
+                    clip = clip,
+                    dpPerSec = dpPerSec,
+                    onZoomChange = { dpPerSec = it }
+                )
             }
 
-            // ---------- Transport & timeline zoom/undo bar ----------
-            val totalAll = vm.playlistTotalMs().coerceAtLeast(1)
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(StudioSurface)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // ---------- Animated Batch Multi-Select Action Bar ----------
+            AnimatedVisibility(
+                visible = multiSelectMode || vm.multiSelectedIds.isNotEmpty(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
             ) {
-                IconButton(
-                    onClick = { vm.togglePlay() },
-                    enabled = vm.previewAll || (clip != null && !clip.isImage),
-                    modifier = Modifier.testTag("play_pause_button")
-                ) {
-                    Icon(
-                        if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (playing) "Pause" else "Play",
-                        tint = Color.White
-                    )
-                }
-                IconButton(
-                    onClick = { vm.playAll() },
-                    enabled = vm.clips.any { !it.isImage },
-                    modifier = Modifier.testTag("play_all_button")
-                ) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Play full timeline", tint = StudioPrimary)
-                }
-                if (vm.previewAll) {
-                    Slider(
-                        value = projPos.coerceIn(0, totalAll).toFloat() / totalAll,
-                        onValueChange = { vm.seekProject((it * totalAll).toLong()) },
-                        modifier = Modifier.weight(1f)
-                    )
-                } else if (clip != null && !clip.isImage) {
-                    val dur = clip.trimmedMs.coerceAtLeast(1)
-                    Slider(
-                        value = pos.coerceIn(0, dur).toFloat() / dur,
-                        onValueChange = { vm.scrubTo(clip, (it * dur).toLong()) },
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                IconButton(onClick = { dpPerSec = (dpPerSec / 1.35f).coerceAtLeast(12f) }) {
-                    Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out timeline", tint = StudioTextSecondary)
-                }
-                IconButton(onClick = { dpPerSec = (dpPerSec * 1.35f).coerceAtMost(160f) }) {
-                    Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in timeline", tint = StudioTextSecondary)
-                }
-                IconButton(onClick = { vm.undo() }, enabled = vm.undoCount > 0, modifier = Modifier.testTag("undo_button")) {
-                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo")
-                }
-                IconButton(onClick = { vm.redo() }, enabled = vm.redoCount > 0, modifier = Modifier.testTag("redo_button")) {
-                    Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo")
-                }
-            }
-
-            // ---------- Batch Multi-Select Action Bar ----------
-            if (multiSelectMode || vm.multiSelectedIds.isNotEmpty()) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .background(StudioSurfaceElevated)
-                        .border(0.5.dp, StudioAccentAmber.copy(alpha = 0.6f))
+                        .background(colors.panel)
+                        .border(0.6.dp, colors.tallyAccent.copy(alpha = 0.6f))
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -466,7 +481,7 @@ fun EditorScreen(vm: EditorViewModel) {
                     Text(
                         "${vm.multiSelectedIds.size} selected",
                         style = MaterialTheme.typography.labelMedium,
-                        color = StudioAccentAmber,
+                        color = colors.tallyAccent,
                         fontWeight = FontWeight.Bold
                     )
                     AssistChip(onClick = { vm.batchMuteSelected(true) }, label = { Text("Mute") })
@@ -475,16 +490,16 @@ fun EditorScreen(vm: EditorViewModel) {
                     if (vm.copiedAttributes != null) {
                         AssistChip(onClick = { vm.pasteAttributesToSelected() }, label = { Text("Paste Grade") })
                     }
-                    AssistChip(onClick = { vm.batchDeleteSelected() }, label = { Text("Delete", color = StudioDanger) })
+                    AssistChip(onClick = { vm.batchDeleteSelected() }, label = { Text("Delete", color = colors.danger) })
                     TextButton(onClick = { multiSelectMode = false; vm.clearMultiSelection() }) { Text("Done") }
                 }
             }
 
-            // ---------- Multi-track magnetic timeline ----------
+            // ---------- Multi-track Magnetic Timeline (with Pinch-to-Zoom) ----------
             TimelineView(
                 vm = vm,
-                pos = pos,
                 dpPerSec = dpPerSec,
+                onZoomChange = { dpPerSec = it },
                 multiSelectMode = multiSelectMode,
                 tick = { tick() },
                 onAdd = { addMedia() },
@@ -492,38 +507,39 @@ fun EditorScreen(vm: EditorViewModel) {
                 openTool = { tool = it }
             )
 
-            // ---------- Bottom: Studio toolbar or phone active inspector ----------
-            if (tool == null || isWideTablet) {
-                StudioToolbar(
-                    vm = vm,
-                    clip = clip,
-                    multiSelectMode = multiSelectMode,
-                    onToggleMultiSelect = { tick(); multiSelectMode = !multiSelectMode; if (!multiSelectMode) vm.clearMultiSelection() },
-                    onReplaceClip = { replaceClipLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                    openTool = { tick(); tool = it },
-                    addMedia = { tick(); addMedia() },
-                    tick = { tick() }
-                )
-            } else {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(270.dp)
-                        .background(StudioSurface)
-                        .border(0.5.dp, StudioBorder)
-                ) {
-                    ToolInspectorHeader(tool!!, onClose = { tool = null })
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
+            // ---------- Bottom: 2-Tier Command Dock or Animated 3-Detent Phone Inspector ----------
+            AnimatedContent(
+                targetState = if (isWideTablet) null else tool,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "bottomWorkspaceSwitch"
+            ) { activePhoneTool ->
+                if (activePhoneTool == null) {
+                    TwoTierCommandDock(
+                        vm = vm,
+                        clip = clip,
+                        activeCategory = activeCategory,
+                        multiSelectMode = multiSelectMode,
+                        onSelectCategory = { activeCategory = it },
+                        onToggleMultiSelect = { tick(); multiSelectMode = !multiSelectMode; if (!multiSelectMode) vm.clearMultiSelection() },
+                        onReplaceClip = { replaceClipLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                        openTool = { tick(); tool = it },
+                        addMedia = { tick(); addMedia() },
+                        addPipMedia = { tick(); addPipMedia() },
+                        tick = { tick() }
+                    )
+                } else {
+                    ResizableInspectorSheet(
+                        title = activePhoneTool.title,
+                        accentColor = toolAccentColor(activePhoneTool),
+                        detent = inspectorDetent,
+                        onDetentChange = { inspectorDetent = it },
+                        onClose = { tool = null },
+                        maxAvailableHeight = availableHeight
                     ) {
                         ActiveToolPanel(
                             vm = vm,
-                            tool = tool!!,
+                            tool = activePhoneTool,
                             clip = clip,
-                            pos = pos,
                             kfSel = kfSel,
                             onKfSel = { kfSel = it },
                             onPickPip = { addPipMedia() },
@@ -567,109 +583,79 @@ fun EditorScreen(vm: EditorViewModel) {
     ExportStatusDialog(vm)
 }
 
+/**
+ * Isolated leaf transport bar: reads [EditorViewModel.playbackClock] locally so playback ticks
+ * only recompose this narrow strip rather than the entire editor tree.
+ */
 @Composable
-private fun ToolInspectorHeader(tool: Tool, onClose: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(StudioSurfaceElevated)
-            .padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(tool.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        TextButton(onClick = onClose, modifier = Modifier.testTag("close_tool_panel_button")) {
-            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("Done")
-        }
-    }
-}
-
-@Composable
-private fun StudioToolbar(
+private fun TransportScrubBar(
     vm: EditorViewModel,
     clip: Clip?,
-    multiSelectMode: Boolean,
-    onToggleMultiSelect: () -> Unit,
-    onReplaceClip: () -> Unit,
-    openTool: (Tool) -> Unit,
-    addMedia: () -> Unit,
-    tick: () -> Unit
+    dpPerSec: Float,
+    onZoomChange: (Float) -> Unit
 ) {
+    val colors = LocalStudioColors.current
+    val pos = vm.playbackClock.positionMs
+    val projPos = vm.playbackClock.projectPositionMs
+    val playing = vm.playbackClock.isPlaying
+    val totalAll = vm.playlistTotalMs().coerceAtLeast(1)
+
     Row(
         Modifier
             .fillMaxWidth()
-            .background(StudioSurface)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            .background(colors.chrome)
+            .border(0.5.dp, colors.border)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        ToolBtn(Icons.Rounded.Add, "Add", true, StudioPrimary, "tool_add_media") { addMedia() }
-        ToolBtn(Icons.Rounded.PictureInPictureAlt, "PiP", clip != null, StudioPipCoral, "tool_pip") { openTool(Tool.Pip) }
-        ToolBtn(Icons.Rounded.ContentCut, "Split", clip != null && !clip.isImage, StudioTextPrimary, "tool_split") { tick(); vm.split() }
-        ToolBtn(Icons.Rounded.Replay, if (clip?.reversed == true) "Un-Rev" else "Reverse", clip != null && !clip.isImage && !vm.reversingClip, StudioPipCoral, "tool_reverse") { tick(); vm.reverseSelectedClip() }
-        ToolBtn(Icons.Rounded.AcUnit, "Freeze", clip != null && !clip.isImage, StudioAccentAmber, "tool_freeze") { tick(); vm.freezeFrameAtPlayhead() }
-        ToolBtn(Icons.Rounded.SwapHorizontalCircle, "Replace", clip != null, StudioTextPrimary, "tool_replace") { tick(); onReplaceClip() }
-        ToolBtn(Icons.Rounded.BookmarkAdd, "Marker", clip != null, StudioAccentAmber, "tool_marker") { tick(); vm.addMarkerAtPlayhead() }
-        ToolBtn(Icons.Rounded.Checklist, if (multiSelectMode) "Selecting" else "Batch", vm.clips.size > 1, if (multiSelectMode) StudioAccentAmber else StudioTextPrimary, "tool_batch") { onToggleMultiSelect() }
-        ToolBtn(Icons.Rounded.Audiotrack, "Extract Aud", clip != null && !clip.isImage, StudioAudioEmerald, "tool_extract_audio") { tick(); vm.extractAudioFromSelectedClip() }
-        ToolBtn(Icons.Rounded.AutoFixHigh, "Effects", clip != null, StudioPrimary, "tool_effects") { openTool(Tool.Effects) }
-        ToolBtn(Icons.Rounded.Subtitles, "Captions", clip != null, StudioTextIndigo, "tool_text") { openTool(Tool.Text) }
-        ToolBtn(Icons.Rounded.GraphicEq, "Audio", true, StudioAudioEmerald, "tool_audio") { openTool(Tool.Audio) }
-        ToolBtn(Icons.Rounded.AutoAwesome, "Smart", true, StudioAccentAmber, "tool_smart") { openTool(Tool.SmartAi) }
-        ToolBtn(Icons.AutoMirrored.Rounded.CompareArrows, "Trans.", clip != null, StudioTextPrimary, "tool_transition") { openTool(Tool.Transition) }
-        ToolBtn(Icons.Rounded.Speed, "Speed", clip != null && !clip.isImage, StudioTextPrimary, "tool_speed") { openTool(Tool.Speed) }
-        ToolBtn(Icons.Rounded.Tune, "Grade", clip != null, StudioTextPrimary, "tool_adjust") { openTool(Tool.Adjust) }
-        ToolBtn(Icons.Rounded.ColorLens, "Presets", clip != null, StudioTextPrimary, "tool_filters") { openTool(Tool.Filters) }
-        ToolBtn(Icons.Rounded.Diamond, "Keyframes", clip != null, StudioAccentAmber, "tool_keyframes") { openTool(Tool.Keyframes) }
-        ToolBtn(Icons.Rounded.Animation, "Motion", clip != null, StudioTextPrimary, "tool_animate") { openTool(Tool.Animate) }
-        ToolBtn(Icons.AutoMirrored.Rounded.VolumeUp, "Clip Vol", clip != null && !clip.isImage, StudioTextPrimary, "tool_volume") { openTool(Tool.Volume) }
-        ToolBtn(Icons.Rounded.Gradient, "Fade", clip != null, StudioTextPrimary, "tool_fade") { openTool(Tool.Fade) }
-        ToolBtn(Icons.Rounded.Crop, "Crop", clip != null, StudioTextPrimary, "tool_crop") { openTool(Tool.Crop) }
-        ToolBtn(Icons.Rounded.CropRotate, "Transform", clip != null, StudioTextPrimary, "tool_transform") { openTool(Tool.Transform) }
-        ToolBtn(Icons.Rounded.EmojiEmotions, "Stickers", clip != null, StudioTextPrimary, "tool_stickers") { openTool(Tool.Stickers) }
-        ToolBtn(Icons.Rounded.AspectRatio, "Export Set", true, StudioPrimary, "tool_canvas") { openTool(Tool.Canvas) }
-        ToolBtn(Icons.Rounded.Link, if (clip?.groupId != null) "Ungroup" else "Group", clip != null, StudioTextPrimary, "tool_group") { tick(); vm.toggleGroupWithNext() }
-        ToolBtn(Icons.Rounded.ContentCopy, "Copy", clip != null, StudioTextPrimary, "tool_duplicate") { tick(); vm.duplicate() }
-        ToolBtn(Icons.Rounded.DeleteOutline, "Delete", clip != null, StudioDanger, "tool_delete") { tick(); vm.delete() }
-    }
-}
-
-@Composable
-private fun ToolBtn(
-    icon: ImageVector,
-    label: String,
-    enabled: Boolean,
-    tint: Color,
-    tag: String,
-    onClick: () -> Unit
-) {
-    Column(
-        Modifier
-            .widthIn(min = 56.dp)
-            .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (enabled) StudioSurfaceElevated else StudioSurface)
-            .border(0.5.dp, if (enabled) StudioBorder else Color.Transparent, RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-            .testTag(tag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (enabled) tint else StudioTextSecondary.copy(alpha = 0.35f),
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(Modifier.height(3.dp))
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (enabled) StudioTextPrimary else StudioTextSecondary.copy(alpha = 0.4f),
-            maxLines = 1
-        )
+        IconButton(
+            onClick = { vm.togglePlay() },
+            enabled = vm.previewAll || (clip != null && !clip.isImage),
+            modifier = Modifier.testTag("play_pause_button")
+        ) {
+            Icon(
+                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (playing) "Pause" else "Play",
+                tint = colors.textPrimary
+            )
+        }
+        IconButton(
+            onClick = { vm.playAll() },
+            enabled = vm.clips.any { !it.isImage },
+            modifier = Modifier.testTag("play_all_button")
+        ) {
+            Icon(Icons.Rounded.SkipNext, contentDescription = "Play full timeline", tint = colors.tallyAccent)
+        }
+        if (vm.previewAll) {
+            Slider(
+                value = projPos.coerceIn(0, totalAll).toFloat() / totalAll,
+                onValueChange = { vm.seekProject((it * totalAll).toLong()) },
+                modifier = Modifier.weight(1f),
+                colors = SliderDefaults.colors(thumbColor = colors.tallyAccent, activeTrackColor = colors.tallyAccent)
+            )
+        } else if (clip != null && !clip.isImage) {
+            val dur = clip.trimmedMs.coerceAtLeast(1)
+            Slider(
+                value = pos.coerceIn(0, dur).toFloat() / dur,
+                onValueChange = { vm.scrubTo(clip, (it * dur).toLong()) },
+                modifier = Modifier.weight(1f),
+                colors = SliderDefaults.colors(thumbColor = colors.tallyAccent, activeTrackColor = colors.tallyAccent)
+            )
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
+        IconButton(onClick = { onZoomChange((dpPerSec / 1.35f).coerceAtLeast(16f)) }) {
+            Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out timeline", tint = colors.textSecondary)
+        }
+        IconButton(onClick = { onZoomChange((dpPerSec * 1.35f).coerceAtMost(220f)) }) {
+            Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in timeline", tint = colors.textSecondary)
+        }
+        IconButton(onClick = { vm.undo() }, enabled = vm.undoCount > 0, modifier = Modifier.testTag("undo_button")) {
+            Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo")
+        }
+        IconButton(onClick = { vm.redo() }, enabled = vm.redoCount > 0, modifier = Modifier.testTag("redo_button")) {
+            Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo")
+        }
     }
 }
 
@@ -678,7 +664,6 @@ private fun ActiveToolPanel(
     vm: EditorViewModel,
     tool: Tool,
     clip: Clip?,
-    pos: Long,
     kfSel: Int,
     onKfSel: (Int) -> Unit,
     onPickPip: () -> Unit,
@@ -690,6 +675,7 @@ private fun ActiveToolPanel(
     onImportSrt: () -> Unit,
     onExportSrt: () -> Unit
 ) {
+    val colors = LocalStudioColors.current
     when (tool) {
         Tool.Pip -> PipStudioPanel(vm, onPickPip)
         Tool.Audio -> AudioStudioPanel(vm, onPickAudio, onRecordVoice)
@@ -702,7 +688,7 @@ private fun ActiveToolPanel(
                 Tool.Effects -> EffectsPanel(vm, c, onImportLut)
                 Tool.Text -> TextAndCaptionsPanel(vm, c, onDictateCaption, onImportSrt, onExportSrt, onImportFont)
                 Tool.Speed -> {
-                    Slide("Playback speed", c.speed, 0.25f..4f, String.format(Locale.US, "%.2fx", c.speed)) { v ->
+                    Slide("Playback speed", c.speed, 0.25f..4f, String.format(Locale.US, "%.2fx", c.speed), defaultValue = 1f) { v ->
                         vm.update(id) { it.copy(speed = (v * 20).toInt() / 20f) }
                     }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -710,13 +696,13 @@ private fun ActiveToolPanel(
                             FilterChip(selected = c.speed == s, onClick = { vm.update(id) { it.copy(speed = s) } }, label = { Text("${s}x") })
                         }
                     }
-                    Text("Speed ramps (splits clip into 3 ramped segments)", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+                    Text("Speed ramps (splits clip into 3 ramped segments)", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, modifier = Modifier.padding(top = 6.dp))
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AssistChip(onClick = { vm.speedRamp(0) }, label = { Text("Slow-mo middle") })
                         AssistChip(onClick = { vm.speedRamp(1) }, label = { Text("Hero ramp") })
                         AssistChip(onClick = { vm.speedRamp(2) }, label = { Text("Fast rush") })
                     }
-                    Text("Reverse & Slip Source Window", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(top = 6.dp))
+                    Text("Reverse & Slip Source Window", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, modifier = Modifier.padding(top = 6.dp))
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { vm.reverseSelectedClip() },
@@ -734,7 +720,7 @@ private fun ActiveToolPanel(
                         Text("Mute clip audio", Modifier.weight(1f))
                         Switch(checked = c.muted, onCheckedChange = { m -> vm.update(id) { it.copy(muted = m) } })
                     }
-                    Slide("Volume", c.volume, 0f..2f, "${(c.volume * 100).toInt()}%") { v ->
+                    Slide("Volume", c.volume, 0f..2f, "${(c.volume * 100).toInt()}%", defaultValue = 1f) { v ->
                         vm.update(id) { it.copy(volume = v, muted = false) }
                     }
                 }
@@ -746,10 +732,10 @@ private fun ActiveToolPanel(
                     }
                 }
                 Tool.Fade -> {
-                    Slide("Fade in", c.fadeInMs.toFloat(), 0f..3000f, "${c.fadeInMs} ms") { v ->
+                    Slide("Fade in", c.fadeInMs.toFloat(), 0f..3000f, "${c.fadeInMs} ms", defaultValue = 0f) { v ->
                         vm.update(id) { it.copy(fadeInMs = (v / 50).toLong() * 50) }
                     }
-                    Slide("Fade out", c.fadeOutMs.toFloat(), 0f..3000f, "${c.fadeOutMs} ms") { v ->
+                    Slide("Fade out", c.fadeOutMs.toFloat(), 0f..3000f, "${c.fadeOutMs} ms", defaultValue = 0f) { v ->
                         vm.update(id) { it.copy(fadeOutMs = (v / 50).toLong() * 50) }
                     }
                 }
@@ -762,10 +748,10 @@ private fun ActiveToolPanel(
                 }
                 Tool.Adjust -> ProColorGradePanel(vm, c)
                 Tool.Crop -> {
-                    Slide("Left", c.cropL, 0f..0.4f, "${(c.cropL * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropL = v) } }
-                    Slide("Right", c.cropR, 0f..0.4f, "${(c.cropR * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropR = v) } }
-                    Slide("Top", c.cropT, 0f..0.4f, "${(c.cropT * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropT = v) } }
-                    Slide("Bottom", c.cropB, 0f..0.4f, "${(c.cropB * 100).toInt()}%") { v -> vm.update(id) { it.copy(cropB = v) } }
+                    Slide("Left", c.cropL, 0f..0.4f, "${(c.cropL * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(cropL = v) } }
+                    Slide("Right", c.cropR, 0f..0.4f, "${(c.cropR * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(cropR = v) } }
+                    Slide("Top", c.cropT, 0f..0.4f, "${(c.cropT * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(cropT = v) } }
+                    Slide("Bottom", c.cropB, 0f..0.4f, "${(c.cropB * 100).toInt()}%", defaultValue = 0f) { v -> vm.update(id) { it.copy(cropB = v) } }
                 }
                 Tool.Transform -> {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -773,7 +759,7 @@ private fun ActiveToolPanel(
                         FilterChip(selected = c.flipH, onClick = { vm.update(id) { it.copy(flipH = !it.flipH) } }, label = { Text("Flip H") })
                         FilterChip(selected = c.flipV, onClick = { vm.update(id) { it.copy(flipV = !it.flipV) } }, label = { Text("Flip V") })
                     }
-                    Slide("Zoom", c.zoom, 1f..3f, String.format(Locale.US, "%.2fx", c.zoom)) { v -> vm.update(id) { it.copy(zoom = v) } }
+                    Slide("Zoom", c.zoom, 1f..3f, String.format(Locale.US, "%.2fx", c.zoom), defaultValue = 1f) { v -> vm.update(id) { it.copy(zoom = v) } }
                 }
                 Tool.Stickers -> {
                     stickerList.chunked(8).forEach { row ->
@@ -787,7 +773,7 @@ private fun ActiveToolPanel(
                     }
                 }
                 Tool.Transition -> TransitionPanel(vm, c)
-                Tool.Keyframes -> KeyframePanel(vm, c, pos, kfSel, onKfSel)
+                Tool.Keyframes -> KeyframePanel(vm, c, kfSel, onKfSel)
                 else -> {}
             }
         }
@@ -796,8 +782,9 @@ private fun ActiveToolPanel(
 
 @Composable
 private fun TransitionPanel(vm: EditorViewModel, c: Clip) {
+    val colors = LocalStudioColors.current
     val activeMs = if (c.transitionMs > 0L) c.transitionMs else 500L
-    Text("Transition into next clip", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+    Text("Transition into next clip", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         TransitionType.values().forEach { tr ->
             FilterChip(
@@ -808,14 +795,15 @@ private fun TransitionPanel(vm: EditorViewModel, c: Clip) {
         }
     }
     if (c.transitionType != TransitionType.None) {
-        Slide("Duration", activeMs.toFloat(), 150f..1500f, "$activeMs ms") { v ->
+        Slide("Duration", activeMs.toFloat(), 150f..1500f, "$activeMs ms", defaultValue = 500f) { v ->
             vm.setTransition(c.transitionType, (v / 50f).toLong() * 50L)
         }
     }
 }
 
 @Composable
-private fun KeyframePanel(vm: EditorViewModel, c: Clip, pos: Long, sel: Int, onSel: (Int) -> Unit) {
+private fun KeyframePanel(vm: EditorViewModel, c: Clip, sel: Int, onSel: (Int) -> Unit) {
+    val pos = vm.playbackClock.positionMs
     val frac = if (c.isImage) 0f else (pos.toFloat() / c.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
     val secs = c.outputMs / 1000f
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -842,12 +830,12 @@ private fun KeyframePanel(vm: EditorViewModel, c: Clip, pos: Long, sel: Int, onS
             )
         }
     }
-    Slide("Time", k.t, 0f..1f, String.format(Locale.US, "%.1fs", k.t * secs)) { v -> vm.updateKeyframe(idx) { it.copy(t = v) } }
-    Slide("Position X", k.x, -1.5f..1.5f, f2(k.x)) { v -> vm.updateKeyframe(idx) { it.copy(x = v) } }
-    Slide("Position Y", k.y, -1.5f..1.5f, f2(k.y)) { v -> vm.updateKeyframe(idx) { it.copy(y = v) } }
-    Slide("Scale", k.scale, 0.1f..3f, String.format(Locale.US, "%.2fx", k.scale)) { v -> vm.updateKeyframe(idx) { it.copy(scale = v) } }
-    Slide("Rotation", k.rotation, -180f..180f, "${k.rotation.toInt()}°") { v -> vm.updateKeyframe(idx) { it.copy(rotation = v) } }
-    Slide("Opacity", k.opacity, 0f..1f, "${(k.opacity * 100).toInt()}%") { v -> vm.updateKeyframe(idx) { it.copy(opacity = v) } }
+    Slide("Time", k.t, 0f..1f, String.format(Locale.US, "%.1fs", k.t * secs), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(t = v) } }
+    Slide("Position X", k.x, -1.5f..1.5f, f2(k.x), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(x = v) } }
+    Slide("Position Y", k.y, -1.5f..1.5f, f2(k.y), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(y = v) } }
+    Slide("Scale", k.scale, 0.1f..3f, String.format(Locale.US, "%.2fx", k.scale), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(scale = v) } }
+    Slide("Rotation", k.rotation, -180f..180f, "${k.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(rotation = v) } }
+    Slide("Opacity", k.opacity, 0f..1f, "${(k.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(opacity = v) } }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Ease.values().forEach { e ->
             FilterChip(selected = k.ease == e, onClick = { vm.updateKeyframe(idx) { it.copy(ease = e) } }, label = { Text(e.label) })
@@ -858,15 +846,16 @@ private fun KeyframePanel(vm: EditorViewModel, c: Clip, pos: Long, sel: Int, onS
     if (k.ease == Ease.Bezier) {
         Spacer(Modifier.height(6.dp))
         BezierCurvePreview(k.cx1, k.cy1, k.cx2, k.cy2)
-        Slide("Curve P1 X", k.cx1, 0f..1f, f2(k.cx1)) { v -> vm.updateKeyframe(idx) { it.copy(cx1 = v) } }
-        Slide("Curve P1 Y", k.cy1, -0.5f..1.5f, f2(k.cy1)) { v -> vm.updateKeyframe(idx) { it.copy(cy1 = v) } }
-        Slide("Curve P2 X", k.cx2, 0f..1f, f2(k.cx2)) { v -> vm.updateKeyframe(idx) { it.copy(cx2 = v) } }
-        Slide("Curve P2 Y", k.cy2, -0.5f..1.5f, f2(k.cy2)) { v -> vm.updateKeyframe(idx) { it.copy(cy2 = v) } }
+        Slide("Curve P1 X", k.cx1, 0f..1f, f2(k.cx1), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx1 = v) } }
+        Slide("Curve P1 Y", k.cy1, -0.5f..1.5f, f2(k.cy1), defaultValue = 0.1f) { v -> vm.updateKeyframe(idx) { it.copy(cy1 = v) } }
+        Slide("Curve P2 X", k.cx2, 0f..1f, f2(k.cx2), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx2 = v) } }
+        Slide("Curve P2 Y", k.cy2, -0.5f..1.5f, f2(k.cy2), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(cy2 = v) } }
     }
 }
 
 @Composable
 private fun ExportStatusDialog(vm: EditorViewModel) {
+    val colors = LocalStudioColors.current
     val ctx = LocalContext.current
     when (val s = vm.export) {
         is ExportState.Idle -> {}
@@ -877,11 +866,11 @@ private fun ExportStatusDialog(vm: EditorViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
                     Text(s.statusLabel, style = MaterialTheme.typography.bodyMedium)
-                    Text("Background foreground service is active — you can safely switch apps.", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+                    Text("Background foreground service is active — you can safely switch apps.", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 }
             },
             confirmButton = {
-                TextButton(onClick = { vm.cancelExport() }, modifier = Modifier.testTag("cancel_export_button")) { Text("Cancel Export", color = StudioDanger) }
+                TextButton(onClick = { vm.cancelExport() }, modifier = Modifier.testTag("cancel_export_button")) { Text("Cancel Export", color = colors.danger) }
             }
         )
         is ExportState.Done -> AlertDialog(
@@ -891,7 +880,7 @@ private fun ExportStatusDialog(vm: EditorViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Saved to Movies/VideoEditor.")
                     s.validation?.let { v ->
-                        Text(v.summary, style = MaterialTheme.typography.labelSmall, color = StudioAudioEmerald)
+                        Text(v.summary, style = MaterialTheme.typography.labelSmall, color = colors.audioTrack)
                     }
                 }
             },
