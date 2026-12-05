@@ -28,11 +28,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -70,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -124,6 +127,7 @@ fun TimelineView(
     dpPerSec: Float,
     onZoomChange: (Float) -> Unit = {},
     multiSelectMode: Boolean = false,
+    maxHeight: Dp = 240.dp,
     tick: () -> Unit,
     onAdd: () -> Unit,
     onAddPip: (() -> Unit)? = null,
@@ -132,6 +136,7 @@ fun TimelineView(
     val colors = LocalStudioColors.current
     val density = LocalDensity.current
     val scroll = rememberScrollState()
+    val verticalScroll = rememberScrollState()
     var expected by remember { mutableIntStateOf(-1) }
     var trimming by remember { mutableStateOf(false) }
     var selectedAudioId by remember { mutableStateOf<Long?>(null) }
@@ -196,10 +201,13 @@ fun TimelineView(
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(max = maxHeight)
             .background(colors.chrome)
             .border(0.5.dp, colors.border)
+            .verticalScroll(verticalScroll)
     ) {
-        // 1. Pinned Row-Aligned Left Track Header Gutter (strict 1:1 height match with timeline rows)
+        // 1. Pinned Row-Aligned Left Track Header Gutter (strict 1:1 height match with timeline rows;
+        //    right divider drawn via drawBehind so Row height wraps content instead of expanding to fillMaxHeight)
         if (vm.clips.isNotEmpty()) {
             PinnedTrackHeaderGutter(
                 vm = vm,
@@ -208,7 +216,6 @@ fun TimelineView(
                 dpPerSec = dpPerSec,
                 tick = tick
             )
-            Box(Modifier.width(0.5.dp).fillMaxHeight().background(colors.border))
         }
 
         // 2. Scrollable Multi-Track Canvas with 2-Finger Pinch-to-Zoom & Centered Playhead
@@ -598,6 +605,15 @@ private fun PinnedTrackHeaderGutter(
         Modifier
             .width(GUTTER_WIDTH)
             .background(colors.bg)
+            .drawBehind {
+                val stroke = 0.75.dp.toPx()
+                drawLine(
+                    color = colors.border,
+                    start = Offset(size.width - stroke * 0.5f, 0f),
+                    end = Offset(size.width - stroke * 0.5f, size.height),
+                    strokeWidth = stroke
+                )
+            }
             .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(TRACK_ROW_GAP),
         horizontalAlignment = Alignment.CenterHorizontally

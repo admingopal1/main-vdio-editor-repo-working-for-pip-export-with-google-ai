@@ -517,12 +517,18 @@ fun EditorScreen(vm: EditorViewModel) {
                 }
             }
 
-            // ---------- Multi-track Magnetic Timeline (with Pinch-to-Zoom) ----------
+            // ---------- Multi-track Magnetic Timeline (with Pinch-to-Zoom & Bounded Vertical Scroll) ----------
+            val timelineMaxHeight = if (!isWideTablet && tool != null) {
+                (availableHeight * 0.24f).coerceIn(120.dp, 185.dp)
+            } else {
+                (availableHeight * 0.34f).coerceIn(145.dp, 260.dp)
+            }
             TimelineView(
                 vm = vm,
                 dpPerSec = dpPerSec,
                 onZoomChange = { dpPerSec = it },
                 multiSelectMode = multiSelectMode,
+                maxHeight = timelineMaxHeight,
                 tick = { tick() },
                 onAdd = { addMedia() },
                 onAddPip = { addPipMedia() },
