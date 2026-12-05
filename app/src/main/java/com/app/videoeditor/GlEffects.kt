@@ -141,6 +141,7 @@ uniform float uMaskExpansion;
 uniform float uLutEnabled;
 uniform float uLutSize;
 uniform float uLutIntensity;
+uniform int uBlendMode;
 varying vec2 vTexSamplingCoord;
 
 float rand2d(vec2 co) {
@@ -364,6 +365,28 @@ void main() {
     alpha *= m;
   }
 
+  // 10. PiP Blend Mode parity with Export.kt (1=Screen, 2=Add, 3=Multiply, 4=Overlay)
+  if (uBlendMode > 0 && alpha > 0.001) {
+    if (uBlendMode == 1) {
+      float lumS = max(col.r, max(col.g, col.b));
+      alpha *= lumS;
+      col = clamp(col + (vec3(1.0) - col) * 0.25, 0.0, 1.0);
+    } else if (uBlendMode == 2) {
+      float lumA = clamp(dot(col, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+      alpha *= clamp(lumA * 1.15, 0.0, 1.0);
+      col = clamp(col * 1.25, 0.0, 1.0);
+    } else if (uBlendMode == 3) {
+      float lumM = dot(col, vec3(0.299, 0.587, 0.114));
+      alpha *= clamp(1.0 - lumM * 0.72, 0.12, 1.0);
+      col = clamp(col * 0.78, 0.0, 1.0);
+    } else if (uBlendMode == 4) {
+      float lumO = dot(col, vec3(0.299, 0.587, 0.114));
+      float contrast = abs(lumO - 0.5) * 2.0;
+      alpha *= clamp(0.35 + 0.65 * contrast, 0.2, 1.0);
+      col = clamp((col - vec3(0.5)) * 1.35 + vec3(0.5), 0.0, 1.0);
+    }
+  }
+
   gl_FragColor = vec4(col, alpha);
 }
 """
@@ -408,7 +431,8 @@ class CinematicGradeGlEffect(
     private val maskInverted: Boolean = false,
     private val maskExpansion: Float = 0f,
     private val lut: Lut3D? = null,
-    private val lutIntensity: Float = 1f
+    private val lutIntensity: Float = 1f,
+    private val blendMode: BlendModeType = BlendModeType.Normal
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
@@ -418,7 +442,7 @@ class CinematicGradeGlEffect(
             redGain, greenGain, blueGain, shadowTintWarmth, highlightTintWarmth,
             chromaticAberration, pixelation, glitch, lightLeak, posterize, vhs, motionBlur,
             chromaKeyEnabled, chromaKeyColor, chromaKeyTolerance,
-            maskShape, maskFeather, maskInverted, maskExpansion, lut, lutIntensity
+            maskShape, maskFeather, maskInverted, maskExpansion, lut, lutIntensity, blendMode
         )
     }
 
@@ -433,7 +457,8 @@ class CinematicGradeGlEffect(
             chromaticAberration <= 0.001f && pixelation <= 0.001f &&
             glitch <= 0.001f && lightLeak <= 0.001f && posterize <= 0.001f &&
             vhs <= 0.001f && motionBlur <= 0.001f &&
-            !chromaKeyEnabled && maskShape == MaskShape.None && lut == null
+            !chromaKeyEnabled && maskShape == MaskShape.None && lut == null &&
+            blendMode == BlendModeType.Normal
     }
 }
 
@@ -473,7 +498,8 @@ private class CinematicGradeShaderProgram(
     private val maskInverted: Boolean,
     private val maskExpansion: Float,
     private val lut: Lut3D?,
-    private val lutIntensity: Float
+    private val lutIntensity: Float,
+    private val blendMode: BlendModeType
 ) : BaseGlShaderProgram(useHdr, 1) {
 
     private val glProgram = GlProgram(PASSTHROUGH_VERTEX_SHADER, CINEMATIC_GRADE_FRAGMENT_SHADER)
@@ -571,6 +597,16 @@ private class CinematicGradeShaderProgram(
         glProgram.setFloatUniform("uLutEnabled", if (lut != null && lutTexId != 0) 1f else 0f)
         glProgram.setFloatUniform("uLutSize", (lut?.size ?: 0).toFloat())
         glProgram.setFloatUniform("uLutIntensity", lutIntensity)
+        glProgram.setIntUniform(
+            "uBlendMode",
+            when (blendMode) {
+                BlendModeType.Normal -> 0
+                BlendModeType.Screen -> 1
+                BlendModeType.Add -> 2
+                BlendModeType.Multiply -> 3
+                BlendModeType.Overlay -> 4
+            }
+        )
         glProgram.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }

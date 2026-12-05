@@ -20,6 +20,7 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -41,8 +42,10 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -109,7 +112,7 @@ class EditorViewModel @JvmOverloads constructor(
     private val pendingMissingClipsJson = mutableMapOf<Long, JSONObject>()
     private val pendingMissingPipsJson = mutableMapOf<Long, JSONObject>()
     private val pendingMissingAudioJson = mutableMapOf<Long, JSONObject>()
-    var audioTracks by mutableStateOf(listOf<AudioTrack>()); private set
+    var audioTracks by mutableStateOf(listOf<AudioTrack>()); internal set
     var recording by mutableStateOf(false); private set
     val waves = mutableStateMapOf<String, FloatArray>()
     private val waveLoading = mutableSetOf<String>()
@@ -138,11 +141,19 @@ class EditorViewModel @JvmOverloads constructor(
     val player: ExoPlayer = ExoPlayer.Builder(ctx).build()
     val pipPlayer: ExoPlayer = ExoPlayer.Builder(ctx).build()
     val audioPreviewPlayer: ExoPlayer = ExoPlayer.Builder(ctx).build()
+    val multiPipController = MultiPipPlaybackController(ctx, pipPlayer)
+    val multiAudioEngine = MultiTrackAudioPreviewEngine(ctx, audioPreviewPlayer)
+
+    var isPhotoPlaying by mutableStateOf(false); private set
+    var photoLocalMs by mutableLongStateOf(0L); private set
+    var activePlaylistIndex by mutableIntStateOf(0); private set
+    private var photoTickerJob: Job? = null
+    val isPlaybackActive: Boolean get() = player.isPlaying || isPhotoPlaying
+
+    fun pipPlayerFor(pipId: Long): ExoPlayer? = multiPipController.playerFor(pipId)
 
     private var nextId = 1L
     private var previewKey: Triple<Long, Long, Long>? = null
-    private var pipPreviewKey: Triple<Long, Long, Long>? = null
-    private var audioPreviewKey: Triple<Long, Long, Long>? = null
     private var previewImageId = -1L
     private var pendingSeek = -1L
     private var playlist: List<Clip> = emptyList()
@@ -229,9 +240,18 @@ class EditorViewModel @JvmOverloads constructor(
     // ---------- init: load last project, autosave ----------
     init {
         player.addListener(object : Player.Listener {
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                if (previewAll) syncPlaylistItem()
-                syncPlaybackClock()
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (previewAll && playbackState == Player.STATE_ENDED && !isPhotoPlaying) {
+                    val nextIdx = activePlaylistIndex + 1
+                    if (nextIdx in playlist.indices) {
+                        startPlaylistClipAt(nextIdx, 0L, autoPlay = true)
+                    } else {
+                        player.pause()
+                        multiPipController.pauseAll()
+                        multiAudioEngine.pauseAll()
+                        syncPlaybackClock()
+                    }
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -458,11 +478,13 @@ class EditorViewModel @JvmOverloads constructor(
 
     private fun resetPlayback() {
         previewAll = false
-        previewKey = null; pipPreviewKey = null; audioPreviewKey = null
+        stopPhotoTicker()
+        photoLocalMs = 0L
+        previewKey = null
         previewImageId = -1L; previewBitmap = null; pendingSeek = -1L
         player.pause(); player.clearMediaItems()
-        pipPlayer.pause(); pipPlayer.clearMediaItems()
-        audioPreviewPlayer.pause(); audioPreviewPlayer.clearMediaItems()
+        multiPipController.clearAll()
+        multiAudioEngine.clearAll()
     }
 
     private fun applyLoaded(id: String, l: Loaded) {
@@ -936,15 +958,17 @@ class EditorViewModel @JvmOverloads constructor(
         if (previewAll) return projectPositionMs()
         val sel = selected ?: return 0L
         val before = clips.takeWhile { it.id != sel.id }.sumOf { it.outputMs }
-        val local = if (sel.isImage) 0L else (player.currentPosition / sel.speed).toLong()
+        val local = if (sel.isImage) photoLocalMs.coerceIn(0L, sel.outputMs)
+        else (player.currentPosition / sel.speed).toLong()
         return (before + local).coerceIn(0L, totalMs)
     }
 
     fun stepFrame(delta: Int) {
         val c = selected ?: return
-        if (c.isImage) return
         val frameMs = (1000L / (if (fps > 0) fps else 30).coerceAtLeast(15)).coerceAtLeast(16L)
-        val target = (player.currentPosition + delta * frameMs).coerceIn(0L, c.trimmedMs)
+        val maxMs = if (c.isImage) c.outputMs else c.trimmedMs
+        val curMs = if (c.isImage) photoLocalMs else player.currentPosition
+        val target = (curMs + delta * frameMs).coerceIn(0L, maxMs)
         scrubTo(c, target)
     }
 
@@ -1528,113 +1552,50 @@ class EditorViewModel @JvmOverloads constructor(
         toast("PiP audio extracted to Audio Studio lane")
     }
 
-    fun activeVideoPip(timelineMs: Long): PipClip? {
-        val sel = selectedPip
-        if (sel != null && !sel.isImage && timelineMs in sel.offsetMs..sel.timelineEndMs) {
-            return sel
-        }
-        val overlapping = pipClips
-            .filter { !it.isImage && timelineMs in it.offsetMs..it.timelineEndMs }
-            .maxByOrNull { it.zIndex }
-        if (overlapping != null) return overlapping
-        if (sel != null && !sel.isImage) return sel
-        return pipClips.filter { !it.isImage }.maxByOrNull { it.zIndex }
-    }
+    fun activeVideoPip(timelineMs: Long): PipClip? =
+        PlaybackSyncEngine.selectActiveVideoPips(pipClips, timelineMs, selectedPipId, maxSlots = 1).firstOrNull()
 
     fun applyPipPreview(pip: PipClip?) {
-        if (pip == null || pip.isImage) {
-            pipPlayer.pause()
-            if (pipPreviewKey != null) { pipPlayer.clearMediaItems(); pipPreviewKey = null }
+        val timelineMs = currentProjectCursorMs()
+        if (pip == null && pipClips.none { it.visible && !it.isImage }) {
+            multiPipController.clearAll()
             return
         }
-        val key = Triple(pip.id, pip.startMs, pip.endMs)
-        if (key != pipPreviewKey) {
-            pipPreviewKey = key
-            val mi = MediaItem.Builder().setUri(pip.uri)
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(pip.startMs).setEndPositionMs(pip.endMs).build()
-                ).build()
-            pipPlayer.setMediaItem(mi)
-            pipPlayer.prepare()
-        }
-        pipPlayer.volume = if (pip.muted) 0f else pip.volume.coerceIn(0f, 1f)
-        pipPlayer.setPlaybackParameters(PlaybackParameters(pip.speed))
+        multiPipController.syncAll(
+            pipClips = pipClips,
+            timelineMs = timelineMs,
+            selectedPipId = pip?.id ?: selectedPipId,
+            mainIsPlaying = isPlaybackActive
+        )
     }
 
     /**
-     * Keeps [pipPlayer] (both PiP video frames and PiP audio) synchronized with the project timeline
-     * clock [timelineMs] during playback and scrubbing.
+     * Synchronizes up to 3 overlapping video PiP layers (frames, GPU chroma key, and audio)
+     * simultaneously with the project timeline clock [timelineMs] during playback and scrubbing.
      */
     fun syncPipPlayback(timelineMs: Long, mainIsPlaying: Boolean) {
-        val target = activeVideoPip(timelineMs)
-        if (target == null) {
-            if (pipPlayer.isPlaying) pipPlayer.pause()
-            return
-        }
-        applyPipPreview(target)
-        val inWindow = timelineMs in target.offsetMs until target.timelineEndMs
-        if (!inWindow) {
-            if (pipPlayer.isPlaying) pipPlayer.pause()
-            return
-        }
-        val expectedLocalMs = ((timelineMs - target.offsetMs) * target.speed).toLong()
-            .coerceIn(0L, target.trimmedMs.coerceAtLeast(1L))
-        val drift = abs(pipPlayer.currentPosition - expectedLocalMs)
-        if (!mainIsPlaying) {
-            if (pipPlayer.isPlaying) pipPlayer.pause()
-            if (drift > 90L) pipPlayer.seekTo(expectedLocalMs)
-        } else {
-            if (pipPlayer.playbackState == Player.STATE_ENDED || drift > 320L) {
-                pipPlayer.seekTo(expectedLocalMs)
-            }
-            if (!pipPlayer.isPlaying) {
-                pipPlayer.play()
-            }
-        }
+        multiPipController.syncAll(
+            pipClips = pipClips,
+            timelineMs = timelineMs,
+            selectedPipId = selectedPipId,
+            mainIsPlaying = mainIsPlaying
+        )
     }
 
     /**
-     * Synchronizes [audioPreviewPlayer] with the top active unmuted Audio Studio track
-     * so background music, SFX, and voiceovers are audible live during preview playback.
+     * Synchronizes up to 4 overlapping unmuted Audio Studio tracks simultaneously with real-time
+     * fade-in/out, volume automation curve, voice ducking, solo/mute, speed, and pitch.
      */
     fun syncAudioPreview(timelineMs: Long, mainIsPlaying: Boolean) {
-        val anySolo = audioTracks.any { it.solo && !it.muted }
-        val activeTrack = audioTracks.firstOrNull { t ->
-            if (t.muted || (anySolo && !t.solo)) return@firstOrNull false
-            val start = (t.offsetMs + t.delayMs).coerceAtLeast(0L)
-            val dur = if (t.loop) totalMs else (if (t.trimEndMs > t.trimStartMs) ((t.trimEndMs - t.trimStartMs) / t.speed).toLong() else t.durationMs.coerceAtLeast(3000L))
-            timelineMs in start until (start + dur)
-        }
-        if (activeTrack == null) {
-            if (audioPreviewPlayer.isPlaying) audioPreviewPlayer.pause()
-            return
-        }
-        val key = Triple(activeTrack.id, activeTrack.trimStartMs, activeTrack.trimEndMs)
-        if (key != audioPreviewKey) {
-            audioPreviewKey = key
-            val clipBuilder = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(activeTrack.trimStartMs)
-            if (activeTrack.trimEndMs > activeTrack.trimStartMs) clipBuilder.setEndPositionMs(activeTrack.trimEndMs)
-            val mi = MediaItem.Builder().setUri(activeTrack.uri).setClippingConfiguration(clipBuilder.build()).build()
-            audioPreviewPlayer.setMediaItem(mi)
-            audioPreviewPlayer.repeatMode = if (activeTrack.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            audioPreviewPlayer.prepare()
-        }
-        audioPreviewPlayer.volume = activeTrack.volume.coerceIn(0f, 1f)
-        audioPreviewPlayer.setPlaybackParameters(PlaybackParameters(activeTrack.speed, activeTrack.pitch))
-        val trackStart = (activeTrack.offsetMs + activeTrack.delayMs).coerceAtLeast(0L)
-        val rawPos = ((timelineMs - trackStart).coerceAtLeast(0L) * activeTrack.speed).toLong()
-        val targetPos = if (activeTrack.loop && activeTrack.durationMs > 200L) rawPos % activeTrack.durationMs else rawPos
-        val drift = abs(audioPreviewPlayer.currentPosition - targetPos)
-        if (!mainIsPlaying) {
-            if (audioPreviewPlayer.isPlaying) audioPreviewPlayer.pause()
-            if (drift > 140L) audioPreviewPlayer.seekTo(targetPos)
-        } else {
-            if (audioPreviewPlayer.playbackState == Player.STATE_ENDED || drift > 380L) {
-                audioPreviewPlayer.seekTo(targetPos)
-            }
-            if (!audioPreviewPlayer.isPlaying) audioPreviewPlayer.play()
-        }
+        val waveDurations = waves.mapValues { it.value.size * 100L }
+        multiAudioEngine.syncAll(
+            clips = clips,
+            tracks = audioTracks,
+            timelineMs = timelineMs,
+            projectTotalMs = totalMs.coerceAtLeast(1L),
+            waveDurationsMs = waveDurations,
+            mainIsPlaying = mainIsPlaying
+        )
     }
 
     // ---------- LUT import ----------
@@ -1720,8 +1681,9 @@ class EditorViewModel @JvmOverloads constructor(
         val clean = spokenText.trim()
         if (clean.isEmpty()) return
         val c = selected ?: return
-        val dur = c.trimmedMs.coerceAtLeast(1000L)
-        val startFrac = if (c.isImage) 0f else (player.currentPosition.toFloat() / dur).coerceIn(0f, 0.85f)
+        val dur = (if (c.isImage) c.outputMs else c.trimmedMs).coerceAtLeast(1000L)
+        val curLocal = if (c.isImage) photoLocalMs else player.currentPosition
+        val startFrac = (curLocal.toFloat() / dur).coerceIn(0f, 0.85f)
         val estimatedDurFrac = ((clean.split(Regex("\\s+")).size * 420L).coerceIn(1200L, 6000L).toFloat() / dur)
         val endFrac = (startFrac + estimatedDurFrac).coerceIn(startFrac + 0.08f, 1f)
         val layer = TextLayer(
@@ -1880,7 +1842,7 @@ class EditorViewModel @JvmOverloads constructor(
             r.prepare()
             r.start()
             recorder = r; recordFile = f; recordOffsetMs = offset; recording = true
-            if (clips.any { !it.isImage }) playAll()
+            if (clips.isNotEmpty()) playAll()
             true
         } catch (_: Exception) {
             toast("Could not start recording")
@@ -1893,7 +1855,11 @@ class EditorViewModel @JvmOverloads constructor(
         runCatching { r.stop() }
         r.release()
         recorder = null; recording = false
+        stopPhotoTicker()
         player.pause()
+        multiPipController.pauseAll()
+        multiAudioEngine.pauseAll()
+        syncPlaybackClock()
         val f = recordFile ?: return
         if (f.exists() && f.length() > 1000) addAudio(Uri.fromFile(f), "Voiceover", recordOffsetMs, isVoiceover = true)
         else toast("Recording was too short")
@@ -2262,7 +2228,26 @@ class EditorViewModel @JvmOverloads constructor(
                 .setStartPositionMs(c.startMs).setEndPositionMs(c.endMs).build()
         ).build()
 
-    private fun applyClipSettings(c: Clip, kfFrac: Float = -1f) {
+    private fun stopPhotoTicker() {
+        photoTickerJob?.cancel()
+        photoTickerJob = null
+        isPhotoPlaying = false
+    }
+
+    private fun loadPhotoPreviewImmediate(c: Clip) {
+        if (previewImageId == c.id && previewBitmap != null) return
+        previewImageId = c.id
+        // Immediately show cached thumbnail so mixed-media transitions never flash black while full-res decodes
+        thumbs[c.id]?.let { previewBitmap = it }
+        viewModelScope.launch {
+            val decoded = withContext(Dispatchers.IO) { decodeBitmap(c.uri, 1600) }
+            if (previewImageId == c.id && decoded != null) {
+                previewBitmap = decoded
+            }
+        }
+    }
+
+    private fun applyClipSettings(c: Clip, kfFrac: Float = -1f, liveAnimate: Boolean = isPlaybackActive) {
         player.setPlaybackParameters(PlaybackParameters(c.speed))
         player.volume = if (c.muted) 0f else c.volume.coerceAtMost(1f)
         player.setVideoEffects(
@@ -2275,23 +2260,23 @@ class EditorViewModel @JvmOverloads constructor(
                 kfFrac = kfFrac,
                 bypassGrading = bypassGrading,
                 canvasBackground = canvasBackground,
-                fillFrame = fill
+                fillFrame = fill,
+                liveAnimatePreview = liveAnimate
             )
         )
     }
 
-    fun applyPreview(c: Clip, kfFrac: Float = -1f) {
+    fun applyPreview(c: Clip, kfFrac: Float = -1f, liveAnimate: Boolean = isPlaybackActive) {
         if (previewAll) return
         if (c.isImage) {
             pendingSeek = -1L
             player.pause()
             if (previewKey != null) { player.clearMediaItems(); previewKey = null }
-            if (previewImageId != c.id) {
-                previewImageId = c.id
-                viewModelScope.launch { previewBitmap = withContext(Dispatchers.IO) { decodeBitmap(c.uri, 1600) } }
-            }
+            photoLocalMs = photoLocalMs.coerceIn(0L, c.outputMs.coerceAtLeast(1L))
+            loadPhotoPreviewImmediate(c)
             return
         }
+        stopPhotoTicker()
         previewBitmap = null; previewImageId = -1L
         val key = Triple(c.id, c.startMs, c.endMs)
         if (key != previewKey) {
@@ -2299,113 +2284,225 @@ class EditorViewModel @JvmOverloads constructor(
             player.setMediaItem(clipItem(c))
             player.prepare()
         }
-        applyClipSettings(c, kfFrac)
+        applyClipSettings(c, kfFrac, liveAnimate)
         if (pendingSeek >= 0) { player.seekTo(pendingSeek); pendingSeek = -1L }
     }
 
     fun scrubTo(c: Clip, localMs: Long) {
+        stopPhotoTicker()
         player.pause()
-        pipPlayer.pause()
-        audioPreviewPlayer.pause()
+        multiPipController.pauseAll()
+        multiAudioEngine.pauseAll()
         if (previewAll) {
             previewAll = false; player.clearMediaItems(); previewKey = null
-            if (c.id == selectedId) { selected?.let { applyPreview(it) } }
+            if (c.id == selectedId) { selected?.let { applyPreview(it, liveAnimate = false) } }
+        }
+        val clampedLocal = if (c.isImage) {
+            localMs.coerceIn(0L, c.outputMs.coerceAtLeast(1L))
+        } else {
+            localMs.coerceIn(0L, c.trimmedMs.coerceAtLeast(1L))
         }
         if (c.id != selectedId) {
             selectedId = c.id
-            pendingSeek = localMs
-        } else if (!c.isImage) {
-            player.seekTo(localMs)
+            if (c.isImage) {
+                photoLocalMs = clampedLocal
+                loadPhotoPreviewImmediate(c)
+            } else {
+                pendingSeek = clampedLocal
+            }
+        } else if (c.isImage) {
+            photoLocalMs = clampedLocal
+        } else {
+            player.seekTo(clampedLocal)
         }
         val before = clips.takeWhile { it.id != c.id }.sumOf { it.outputMs }
-        val timelineMs = before + (localMs / c.speed).toLong()
-        playbackClock.update(localMs, timelineMs, playing = false)
+        val localOutput = if (c.isImage) clampedLocal else (clampedLocal / c.speed).toLong()
+        val timelineMs = before + localOutput
+        playbackClock.update(clampedLocal, timelineMs, playing = false)
         syncPipPlayback(timelineMs, mainIsPlaying = false)
         syncAudioPreview(timelineMs, mainIsPlaying = false)
     }
 
     fun playAll() {
-        val vids = clips.filter { !it.isImage }
-        if (vids.isEmpty()) { toast("Add a video first"); return }
-        previewBitmap = null; previewImageId = -1L
-        playlist = vids; previewAll = true; previewKey = null
-        val start = vids.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
-        player.setMediaItems(vids.map { clipItem(it) }, start, 0L)
-        player.prepare()
-        applyClipSettings(vids[start])
-        selectedId = vids[start].id
-        player.play()
-        val startTimelineMs = vids.take(start).sumOf { it.outputMs }
-        syncPipPlayback(startTimelineMs, mainIsPlaying = true)
-        syncAudioPreview(startTimelineMs, mainIsPlaying = true)
+        if (clips.isEmpty()) { toast("Add a video or photo first"); return }
+        stopPhotoTicker()
+        playlist = clips.toList()
+        previewAll = true
+        previewKey = null
+        val start = playlist.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+        startPlaylistClipAt(start, 0L, autoPlay = true)
     }
 
-    private fun syncPlaylistItem() {
-        val c = playlist.getOrNull(player.currentMediaItemIndex) ?: return
+    private fun startPlaylistClipAt(index: Int, localOutputMs: Long, autoPlay: Boolean) {
+        if (index !in playlist.indices) {
+            stopPhotoTicker()
+            player.pause()
+            multiPipController.pauseAll()
+            multiAudioEngine.pauseAll()
+            val endTotal = playlistTotalMs()
+            val lastClip = playlist.lastOrNull()
+            val lastPos = if (lastClip?.isImage == true) lastClip.outputMs else player.currentPosition.coerceAtLeast(0L)
+            playbackClock.update(lastPos, endTotal, playing = false)
+            return
+        }
+        activePlaylistIndex = index
+        val c = playlist[index]
         selectedId = c.id
-        applyClipSettings(c)
+        val clipStartMs = playlist.take(index).sumOf { it.outputMs }
+        val clampedOut = localOutputMs.coerceIn(0L, c.outputMs.coerceAtLeast(1L))
+        val timelineMs = clipStartMs + clampedOut
+
+        if (c.isImage) {
+            player.pause()
+            player.clearMediaItems()
+            previewKey = null
+            loadPhotoPreviewImmediate(c)
+            photoLocalMs = clampedOut
+            playbackClock.update(clampedOut, timelineMs, playing = autoPlay)
+            syncPipPlayback(timelineMs, mainIsPlaying = autoPlay)
+            syncAudioPreview(timelineMs, mainIsPlaying = autoPlay)
+            if (autoPlay) {
+                startPhotoPlaybackTicker(c, clipStartMs, inPlayAll = true)
+            } else {
+                stopPhotoTicker()
+            }
+        } else {
+            stopPhotoTicker()
+            previewBitmap = null
+            previewImageId = -1L
+            val localSrcMs = (clampedOut * c.speed).toLong().coerceIn(0L, c.trimmedMs.coerceAtLeast(1L))
+            player.setMediaItem(clipItem(c), localSrcMs)
+            player.prepare()
+            applyClipSettings(c, kfFrac = -1f, liveAnimate = autoPlay)
+            if (autoPlay) player.play() else player.pause()
+            playbackClock.update(localSrcMs, timelineMs, playing = autoPlay)
+            syncPipPlayback(timelineMs, mainIsPlaying = autoPlay)
+            syncAudioPreview(timelineMs, mainIsPlaying = autoPlay)
+        }
+    }
+
+    private fun startPhotoPlaybackTicker(clip: Clip, clipStartTimelineMs: Long, inPlayAll: Boolean) {
+        photoTickerJob?.cancel()
+        isPhotoPlaying = true
+        val clipDur = clip.outputMs.coerceAtLeast(100L)
+        val startLocal = photoLocalMs.coerceIn(0L, clipDur)
+        val startWall = SystemClock.elapsedRealtime()
+        photoTickerJob = viewModelScope.launch {
+            while (isActive && isPhotoPlaying) {
+                val elapsed = (SystemClock.elapsedRealtime() - startWall).coerceAtLeast(0L)
+                val nextLocal = (startLocal + elapsed).coerceAtMost(clipDur)
+                photoLocalMs = nextLocal
+                val projNow = clipStartTimelineMs + nextLocal
+                playbackClock.update(nextLocal, projNow, playing = true)
+                syncPipPlayback(projNow, mainIsPlaying = true)
+                syncAudioPreview(projNow, mainIsPlaying = true)
+                if (nextLocal >= clipDur) {
+                    isPhotoPlaying = false
+                    photoTickerJob = null
+                    if (inPlayAll && previewAll) {
+                        startPlaylistClipAt(activePlaylistIndex + 1, 0L, autoPlay = true)
+                    } else {
+                        playbackClock.update(clipDur, clipStartTimelineMs + clipDur, playing = false)
+                        multiPipController.pauseAll()
+                        multiAudioEngine.pauseAll()
+                    }
+                    break
+                }
+                delay(33L)
+            }
+        }
     }
 
     fun stopPlayAll() {
         if (!previewAll) return
         previewAll = false
+        stopPhotoTicker()
         player.pause(); player.clearMediaItems(); previewKey = null
-        pipPlayer.pause()
-        audioPreviewPlayer.pause()
-        selected?.let { applyPreview(it) }
+        multiPipController.pauseAll()
+        multiAudioEngine.pauseAll()
+        selected?.let { applyPreview(it, liveAnimate = false) }
+        syncPlaybackClock()
     }
 
     private fun leavePlayAll() {
         if (!previewAll) return
         previewAll = false
+        stopPhotoTicker()
         player.pause(); player.clearMediaItems(); previewKey = null
-        pipPlayer.pause()
-        audioPreviewPlayer.pause()
-        viewModelScope.launch { delay(150); selected?.let { applyPreview(it) } }
+        multiPipController.pauseAll()
+        multiAudioEngine.pauseAll()
+        viewModelScope.launch { delay(150); selected?.let { applyPreview(it, liveAnimate = false) } }
     }
 
     fun projectPositionMs(): Long {
-        if (!previewAll) return 0L
-        val idx = player.currentMediaItemIndex
+        if (!previewAll || playlist.isEmpty()) return 0L
+        val idx = activePlaylistIndex.coerceIn(0, playlist.lastIndex)
         val before = playlist.take(idx).sumOf { it.outputMs }
-        val c = playlist.getOrNull(idx)
-        return before + (player.currentPosition / (c?.speed ?: 1f)).toLong()
+        val c = playlist[idx]
+        val localOut = if (c.isImage) {
+            photoLocalMs.coerceIn(0L, c.outputMs)
+        } else {
+            (player.currentPosition.coerceAtLeast(0L) / c.speed).toLong().coerceIn(0L, c.outputMs)
+        }
+        return before + localOut
     }
 
     fun playlistTotalMs(): Long = if (previewAll) playlist.sumOf { it.outputMs } else 0L
 
     fun syncPlaybackClock() {
-        val p = player.currentPosition.coerceAtLeast(0L)
+        val activeClip = if (previewAll) playlist.getOrNull(activePlaylistIndex) else selected
+        val p = if (activeClip?.isImage == true) photoLocalMs.coerceAtLeast(0L) else player.currentPosition.coerceAtLeast(0L)
         val proj = if (previewAll) projectPositionMs() else currentProjectCursorMs()
-        playbackClock.update(p, proj, player.isPlaying)
+        playbackClock.update(p, proj, isPlaybackActive)
     }
 
     fun seekProject(ms: Long) {
-        var acc = 0L
-        for ((i, c) in playlist.withIndex()) {
-            if (ms < acc + c.outputMs || i == playlist.lastIndex) {
-                val localMs = ((ms - acc) * c.speed).toLong().coerceAtLeast(0L)
-                player.seekTo(i, localMs)
-                playbackClock.update(localMs, ms, player.isPlaying)
-                syncPipPlayback(ms, mainIsPlaying = player.isPlaying)
-                syncAudioPreview(ms, mainIsPlaying = player.isPlaying)
-                return
-            }
-            acc += c.outputMs
-        }
+        if (!previewAll || playlist.isEmpty()) return
+        val resolved = PlaybackSyncEngine.resolveTimelineCursor(playlist, ms) ?: return
+        val wasPlaying = isPlaybackActive
+        startPlaylistClipAt(resolved.clipIndex, resolved.localOutputMs, autoPlay = wasPlaying)
     }
 
     fun togglePlay() {
-        if (!previewAll && selected?.isImage == true) return
-        if (player.isPlaying) {
+        if (isPlaybackActive) {
+            stopPhotoTicker()
             player.pause()
-            pipPlayer.pause()
-            audioPreviewPlayer.pause()
+            multiPipController.pauseAll()
+            multiAudioEngine.pauseAll()
             syncPlaybackClock()
-        } else {
-            if (player.playbackState == Player.STATE_ENDED) {
-                if (previewAll) player.seekTo(0, 0L) else player.seekTo(0)
+            return
+        }
+        if (previewAll && playlist.isNotEmpty()) {
+            val cur = playlist.getOrNull(activePlaylistIndex)
+            if (cur == null) {
+                startPlaylistClipAt(0, 0L, autoPlay = true)
+            } else if (cur.isImage) {
+                val atEnd = activePlaylistIndex == playlist.lastIndex && photoLocalMs >= cur.outputMs
+                if (atEnd) startPlaylistClipAt(0, 0L, autoPlay = true)
+                else startPlaylistClipAt(activePlaylistIndex, if (photoLocalMs >= cur.outputMs) 0L else photoLocalMs, autoPlay = true)
+            } else {
+                if (player.playbackState == Player.STATE_ENDED) {
+                    startPlaylistClipAt(0, 0L, autoPlay = true)
+                } else {
+                    applyClipSettings(cur, kfFrac = -1f, liveAnimate = true)
+                    player.play()
+                    val posNow = currentProjectCursorMs()
+                    playbackClock.update(player.currentPosition.coerceAtLeast(0L), posNow, playing = true)
+                    syncPipPlayback(posNow, mainIsPlaying = true)
+                    syncAudioPreview(posNow, mainIsPlaying = true)
+                }
             }
+            return
+        }
+        val sel = selected ?: return
+        if (sel.isImage) {
+            if (photoLocalMs >= sel.outputMs) photoLocalMs = 0L
+            loadPhotoPreviewImmediate(sel)
+            val before = clips.takeWhile { it.id != sel.id }.sumOf { it.outputMs }
+            startPhotoPlaybackTicker(sel, before, inPlayAll = false)
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+            applyClipSettings(sel, kfFrac = -1f, liveAnimate = true)
             player.play()
             val cur = currentProjectCursorMs()
             playbackClock.update(player.currentPosition.coerceAtLeast(0L), cur, playing = true)
@@ -2469,6 +2566,7 @@ class EditorViewModel @JvmOverloads constructor(
 
     private fun releasePreviewDecodersForExport() {
         runCatching {
+            stopPhotoTicker()
             previewAll = false
             previewKey = null
             player.pause()
@@ -2476,16 +2574,12 @@ class EditorViewModel @JvmOverloads constructor(
             player.clearMediaItems()
         }
         runCatching {
-            pipPlayer.pause()
+            multiPipController.clearAll()
             pipPlayer.stop()
-            pipPlayer.clearMediaItems()
-            pipPreviewKey = null
         }
         runCatching {
-            audioPreviewPlayer.pause()
+            multiAudioEngine.clearAll()
             audioPreviewPlayer.stop()
-            audioPreviewPlayer.clearMediaItems()
-            audioPreviewKey = null
         }
     }
 
@@ -2722,6 +2816,7 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     override fun onCleared() {
+        stopPhotoTicker()
         runCatching { recorder?.stop() }
         recorder?.release()
         if (transformer != null || export is ExportState.Running) {
@@ -2731,6 +2826,8 @@ class EditorViewModel @JvmOverloads constructor(
         transformer = null
         activeExportFile?.delete()
         thumbnailCache.clearMemory()
+        multiPipController.releaseExtraPlayers()
+        multiAudioEngine.releaseExtraPlayers()
         player.release()
         pipPlayer.release()
         audioPreviewPlayer.release()

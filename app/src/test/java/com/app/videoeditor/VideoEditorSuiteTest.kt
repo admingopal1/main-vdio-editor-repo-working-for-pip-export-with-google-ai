@@ -1499,7 +1499,407 @@ class VideoEditorSuiteTest {
             vm.audioPreviewPlayer.release()
         }
     }
+
+    @Test
+    fun phase2_mixedPhotoVideoPlayAll_sequencesPhotosAndVideosWithAccurateCursorAndSeek() {
+        val vm = EditorViewModel(app)
+        try {
+            val photo1 = Clip(1L, Uri.parse("content://media/photo/1"), 60_000L, 1080, 1920, startMs = 0L, endMs = 3_000L, isImage = true)
+            val video1 = Clip(2L, Uri.parse("content://media/video/2"), 5_000L, 1920, 1080, startMs = 0L, endMs = 5_000L, isImage = false)
+            val photo2 = Clip(3L, Uri.parse("content://media/photo/3"), 60_000L, 1080, 1920, startMs = 0L, endMs = 2_000L, isImage = true)
+            vm.clips = listOf(photo1, video1, photo2)
+            vm.selectedId = photo1.id
+
+            // playAll() must include BOTH photo and video clips (total = 3s + 5s + 2s = 10s)
+            vm.playAll()
+            assertTrue("playAll() must enter previewAll mode for mixed photo/video timeline", vm.previewAll)
+            assertEquals("playlistTotalMs must include photo durations", 10_000L, vm.playlistTotalMs())
+            assertEquals(photo1.id, vm.selectedId)
+            assertTrue("Starting playAll() on photo clip must activate photo playback ticker", vm.isPhotoPlaying)
+
+            // Seeking into the middle video clip (4.5s) transitions cleanly from photo -> video
+            vm.seekProject(4_500L)
+            assertEquals(1, vm.activePlaylistIndex)
+            assertEquals(video1.id, vm.selectedId)
+            assertFalse("Video clip must not use photo ticker", vm.isPhotoPlaying)
+
+            // Seeking into the trailing photo clip (9.0s -> 1.0s into photo2) transitions cleanly from video -> photo
+            vm.seekProject(9_000L)
+            assertEquals(2, vm.activePlaylistIndex)
+            assertEquals(photo2.id, vm.selectedId)
+            assertEquals(1_000L, vm.photoLocalMs)
+            assertEquals(9_000L, vm.projectPositionMs())
+
+            // Stop playAll and verify standalone photo scrub, 1-frame step, and togglePlay()
+            vm.stopPlayAll()
+            assertFalse(vm.previewAll)
+            vm.scrubTo(photo1, 1_200L)
+            assertEquals(photo1.id, vm.selectedId)
+            assertEquals(1_200L, vm.photoLocalMs)
+            assertEquals(1_200L, vm.currentProjectCursorMs())
+
+            vm.stepFrame(1)
+            assertTrue("1-frame step forward must advance photoLocalMs", vm.photoLocalMs > 1_200L)
+
+            vm.togglePlay()
+            assertTrue("Standalone photo togglePlay() must start playback", vm.isPhotoPlaying)
+            vm.togglePlay()
+            assertFalse("Second togglePlay() must pause photo playback", vm.isPhotoPlaying)
+        } finally {
+            vm.multiPipController.releaseExtraPlayers()
+            vm.multiAudioEngine.releaseExtraPlayers()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase2_previewExportParity_photoTransformsMasksChromaAndTransitions() {
+        val baseClip = Clip(
+            id = 10L,
+            uri = Uri.parse("content://media/photo/10"),
+            durationMs = 60_000L,
+            width = 128,
+            height = 128,
+            startMs = 0L,
+            endMs = 4_000L,
+            isImage = true,
+            fadeInMs = 500L,
+            transitionType = TransitionType.FlashWhite,
+            transitionMs = 500L
+        )
+        // Fade-in & FlashWhite transition evaluation
+        val startTr = PlaybackSyncEngine.evaluateTransitionPreview(baseClip, 250L)
+        assertEquals(0.5f, startTr.alpha, 0.02f)
+        assertEquals(0f, startTr.flashWhiteAlpha, 0.01f)
+
+        val endTr = PlaybackSyncEngine.evaluateTransitionPreview(baseClip, 3_750L)
+        assertTrue("FlashWhite transition must ramp white flash alpha > 0.4", endTr.flashWhiteAlpha > 0.4f)
+
+        val slideTr = PlaybackSyncEngine.evaluateTransitionPreview(
+            baseClip.copy(transitionType = TransitionType.SlideLeft, transitionMs = 600L),
+            3_700L
+        )
+        assertTrue("SlideLeft transition must shift translationX negative", slideTr.translationXFrac < -0.15f)
+
+        // Combined Ken Burns + Keyframe + Transition transform parity on photos
+        val animClip = baseClip.copy(
+            anim = Anim.ZoomIn,
+            keyframes = listOf(Keyframe(0f, x = 0f, scale = 1f), Keyframe(1f, x = 0.4f, scale = 1.5f)),
+            transitionType = TransitionType.None,
+            transitionMs = 0L,
+            fadeInMs = 0L
+        )
+        val midXf = PlaybackSyncEngine.evaluatePhotoPreviewTransform(animClip, 2_000L)
+        assertTrue("ZoomIn + Keyframe scale at midpoint must exceed 1.3x", midXf.scaleX > 1.3f)
+        assertTrue("Keyframe X translation at midpoint must be positive", midXf.translationXFrac > 0.05f)
+
+        // PhotoParityRenderer: crop + filter invert + circle mask + inverted mask + green-screen chroma key
+        val greenAndRed = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888)
+        for (y in 0 until 80) {
+            for (x in 0 until 80) {
+                greenAndRed.setPixel(x, y, if (x < 40) Color.rgb(0, 255, 0) else Color.rgb(220, 30, 30))
+            }
+        }
+        try {
+            val cropped = PhotoParityRenderer.render(greenAndRed, baseClip.copy(cropL = 0.25f, cropR = 0.25f), bypassGrading = true)
+            assertEquals(40, cropped.width)
+            cropped.recycle()
+
+            val circleMasked = PhotoParityRenderer.render(
+                greenAndRed,
+                baseClip.copy(maskShape = MaskShape.Circle, maskFeather = 0.02f),
+                bypassGrading = false
+            )
+            assertTrue("Circle mask center must remain opaque", Color.alpha(circleMasked.getPixel(40, 40)) > 240)
+            assertTrue("Circle mask corner must become transparent", Color.alpha(circleMasked.getPixel(2, 2)) < 15)
+            circleMasked.recycle()
+
+            val invertedMasked = PhotoParityRenderer.render(
+                greenAndRed,
+                baseClip.copy(maskShape = MaskShape.Circle, maskFeather = 0.02f, maskInverted = true),
+                bypassGrading = false
+            )
+            assertTrue("Inverted circle mask center must be transparent", Color.alpha(invertedMasked.getPixel(40, 40)) < 15)
+            assertTrue("Inverted circle mask corner must be opaque", Color.alpha(invertedMasked.getPixel(2, 2)) > 240)
+            invertedMasked.recycle()
+
+            val chromaKeyed = PhotoParityRenderer.render(
+                greenAndRed,
+                baseClip.copy(chromaKeyEnabled = true, chromaKeyColor = Color.GREEN, chromaKeyTolerance = 0.35f),
+                bypassGrading = false
+            )
+            assertEquals("Pure green pixel must be keyed transparent", 0, Color.alpha(chromaKeyed.getPixel(10, 40)))
+            assertEquals("Red subject pixel must remain opaque", 255, Color.alpha(chromaKeyed.getPixel(65, 40)))
+            chromaKeyed.recycle()
+        } finally {
+            greenAndRed.recycle()
+        }
+
+        // GPU blendMode parity shader must not be treated as no-op
+        assertFalse(CinematicGradeGlEffect(blendMode = BlendModeType.Screen).isNoOp(1920, 1080))
+        assertFalse(CinematicGradeGlEffect(blendMode = BlendModeType.Multiply).isNoOp(1920, 1080))
+
+        // Live preview video effects include animations/transitions when liveAnimatePreview = true,
+        // while export-only OverlayEffect captions stay out of preview (rendered by GlobalCaptionOverlayHost)
+        val vidWithCaption = Clip(
+            id = 11L,
+            uri = Uri.parse("content://media/video/11"),
+            durationMs = 4_000L,
+            width = 1920,
+            height = 1080,
+            anim = Anim.ZoomIn,
+            transitionType = TransitionType.SlideLeft,
+            transitionMs = 500L,
+            layers = listOf(TextLayer(id = 1L, text = "Synced Title"))
+        )
+        val previewFx = buildVideoEffects(app, vidWithCaption, null, forExport = false, liveAnimatePreview = true)
+        val exportFx = buildVideoEffects(app, vidWithCaption, null, forExport = true)
+        assertTrue("Live preview must include animated Matrix/Transition effects", previewFx.isNotEmpty())
+        assertTrue(
+            "Preview must not attach Media3 OverlayEffect captions (handled by GlobalCaptionOverlayHost)",
+            previewFx.none { it is androidx.media3.effect.OverlayEffect }
+        )
+        assertTrue(
+            "Export must still attach Media3 OverlayEffect captions",
+            exportFx.any { it is androidx.media3.effect.OverlayEffect }
+        )
+    }
+
+    @Test
+    fun phase2_multiPipController_bindsMultipleOverlappingVideoPipsSimultaneously() {
+        val vm = EditorViewModel(app)
+        try {
+            val pip1 = PipClip(101L, Uri.parse("content://media/pip/1"), "Cam A", 6_000L, 720, 1280, offsetMs = 0L, zIndex = 1, chromaKeyEnabled = true)
+            val pip2 = PipClip(102L, Uri.parse("content://media/pip/2"), "Cam B", 6_000L, 720, 1280, offsetMs = 500L, zIndex = 3, blendMode = BlendModeType.Screen)
+            val pip3 = PipClip(103L, Uri.parse("content://media/pip/3"), "Cam C", 6_000L, 720, 1280, offsetMs = 1_000L, zIndex = 2)
+            val pip4Hidden = PipClip(104L, Uri.parse("content://media/pip/4"), "Hidden", 6_000L, 720, 1280, offsetMs = 0L, zIndex = 9, visible = false)
+            val pip5Photo = PipClip(105L, Uri.parse("content://media/pip/5"), "Logo", 6_000L, 512, 512, offsetMs = 0L, zIndex = 10, isImage = true)
+
+            vm.pipClips = listOf(pip1, pip2, pip3, pip4Hidden, pip5Photo)
+            vm.selectedPipId = pip1.id
+
+            val selected = PlaybackSyncEngine.selectActiveVideoPips(vm.pipClips, timelineMs = 2_000L, selectedPipId = pip1.id)
+            assertEquals(listOf(pip1.id, pip2.id, pip3.id), selected.map { it.id })
+
+            vm.syncPipPlayback(timelineMs = 2_000L, mainIsPlaying = false)
+            assertEquals(setOf(pip1.id, pip2.id, pip3.id), vm.multiPipController.activeBoundPipIds())
+
+            val p1 = vm.pipPlayerFor(pip1.id)
+            val p2 = vm.pipPlayerFor(pip2.id)
+            val p3 = vm.pipPlayerFor(pip3.id)
+            assertNotNull(p1)
+            assertNotNull(p2)
+            assertNotNull(p3)
+            assertNotSame("Overlapping PiPs 1 & 2 must use distinct ExoPlayer instances", p1, p2)
+            assertNotSame("Overlapping PiPs 2 & 3 must use distinct ExoPlayer instances", p2, p3)
+            assertNull("Hidden video PiP must not occupy a live player slot", vm.pipPlayerFor(pip4Hidden.id))
+            assertNull("Photo PiP must not occupy a video player slot", vm.pipPlayerFor(pip5Photo.id))
+
+            vm.multiPipController.clearAll()
+            assertTrue(vm.multiPipController.activeBoundPipIds().isEmpty())
+        } finally {
+            vm.multiPipController.releaseExtraPlayers()
+            vm.multiAudioEngine.releaseExtraPlayers()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase2_multiTrackAudioPreviewEngine_mixesMultipleTracksWithFadeAutomationAndDucking() {
+        val vm = EditorViewModel(app)
+        try {
+            val bgm = AudioTrack(
+                id = 201L,
+                uri = Uri.parse("content://media/audio/bgm"),
+                name = "BGM",
+                volume = 1.0f,
+                offsetMs = 0L,
+                durationMs = 10_000L,
+                fadeInMs = 1_000L,
+                fadeOutMs = 1_000L,
+                duckingAmount = 0.6f,
+                volumePoints = listOf(VolumePoint(0f, 1f), VolumePoint(0.5f, 0.5f), VolumePoint(1f, 1f))
+            )
+            val vo = AudioTrack(
+                id = 202L,
+                uri = Uri.parse("content://media/audio/vo"),
+                name = "Voiceover",
+                volume = 0.9f,
+                offsetMs = 2_000L,
+                durationMs = 4_000L,
+                isVoiceover = true
+            )
+            val sfx = AudioTrack(
+                id = 203L,
+                uri = Uri.parse("content://media/audio/sfx"),
+                name = "Whoosh",
+                volume = 0.8f,
+                offsetMs = 2_500L,
+                durationMs = 1_500L
+            )
+            val muted = AudioTrack(
+                id = 204L,
+                uri = Uri.parse("content://media/audio/muted"),
+                name = "Muted",
+                volume = 1.0f,
+                offsetMs = 0L,
+                durationMs = 10_000L,
+                muted = true
+            )
+
+            val photoClip = Clip(1L, Uri.parse("content://media/photo/1"), 60_000L, 1080, 1920, startMs = 0L, endMs = 10_000L, isImage = true)
+            vm.clips = listOf(photoClip)
+            vm.audioTracks = listOf(bgm, vo, sfx, muted)
+
+            // Verify fade-in ramp, automation curve & voiceover ducking math
+            val duckWindows = PlaybackSyncEngine.buildDuckWindows(vm.clips, vm.audioTracks, 10_000L)
+            assertEquals(1, duckWindows.size)
+
+            val gainAtFadeInMid = PlaybackSyncEngine.evaluateAudioTrackPreviewGain(bgm, 500L, 10_000L, duckWindows)
+            assertTrue("Fade-in at 500ms must attenuate gain below 0.55 (got $gainAtFadeInMid)", gainAtFadeInMid in 0.40f..0.55f)
+
+            val gainUnducked = PlaybackSyncEngine.evaluateAudioTrackPreviewGain(bgm, 1_500L, 10_000L, duckWindows)
+            val gainDucked = PlaybackSyncEngine.evaluateAudioTrackPreviewGain(bgm, 3_000L, 10_000L, duckWindows)
+            assertTrue("BGM under voiceover ducking ($gainDucked) must be significantly quieter than unducked ($gainUnducked)", gainDucked < gainUnducked * 0.5f)
+
+            // Verify simultaneous multi-track binding at 3_000ms (BGM + Voiceover + SFX active; Muted excluded)
+            vm.syncAudioPreview(timelineMs = 3_000L, mainIsPlaying = false)
+            assertEquals(setOf(bgm.id, vo.id, sfx.id), vm.multiAudioEngine.activeBoundTrackIds())
+
+            // Verify Solo exclusivity
+            vm.audioTracks = listOf(bgm, vo.copy(solo = true), sfx, muted)
+            vm.syncAudioPreview(timelineMs = 3_000L, mainIsPlaying = false)
+            assertEquals(setOf(vo.id), vm.multiAudioEngine.activeBoundTrackIds())
+        } finally {
+            vm.multiPipController.releaseExtraPlayers()
+            vm.multiAudioEngine.releaseExtraPlayers()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase2_globalCaptionSync_evaluatesTimingWindowsAnimationsKeyframesAndKaraokeWords() {
+        val text = "Hello Studio World"
+        val words = SrtCodec.buildWordTimings(text)
+        val layer = TextLayer(
+            id = 301L,
+            text = text,
+            x = 0.05f,
+            y = -0.6f,
+            scale = 1.1f,
+            startFrac = 0.2f,
+            endFrac = 0.8f,
+            anim = TextAnim.Fade,
+            template = CaptionTemplate.KaraokeHighlight,
+            words = words,
+            keyframes = listOf(
+                Keyframe(0f, x = -0.2f, y = 0f, scale = 1f, opacity = 1f),
+                Keyframe(1f, x = 0.2f, y = 0.1f, scale = 1.2f, opacity = 1f)
+            )
+        )
+        val clipDur = 10_000L // Active window: 2_000ms .. 8_000ms (6_000ms span)
+
+        // Outside timing window -> hidden
+        assertFalse(evaluateCaptionState(layer, clipDur, 1_500L).visible)
+        assertFalse(evaluateCaptionState(layer, clipDur, 8_500L).visible)
+
+        // Early inside window -> fade-in alpha ramping + first karaoke word active
+        val early = evaluateCaptionState(layer, clipDur, 2_150L)
+        assertTrue(early.visible)
+        assertTrue("Fade anim should ramp alpha < 0.7 near entry (got ${early.alpha})", early.alpha < 0.7f)
+        assertEquals(0, early.activeWordIndex)
+
+        // Midpoint inside window -> full alpha, middle karaoke word active, keyframe interpolated
+        val mid = evaluateCaptionState(layer, clipDur, 5_000L)
+        assertTrue(mid.visible)
+        assertEquals(1f, mid.alpha, 0.02f)
+        assertEquals(1, mid.activeWordIndex)
+
+        // Late inside window -> final karaoke word active + keyframe offset shifted right
+        val late = evaluateCaptionState(layer, clipDur, 7_500L)
+        assertTrue(late.visible)
+        assertEquals(2, late.activeWordIndex)
+        assertTrue("Keyframe X must shift right over clip duration", late.x > early.x)
+
+        // Verify 1:1 parity with export BitmapOverlay.getOverlaySettings() (clip starts at 0us)
+        val clip = Clip(1L, Uri.parse("content://media/v/1"), clipDur, 1920, 1080, layers = listOf(layer))
+        val exportOverlay = createRichTextOverlay(app, clip, layer, forExport = true) as androidx.media3.effect.BitmapOverlay
+        assertEquals(0f, exportOverlay.getOverlaySettings(0L).alphaScale, 0.001f)
+        val hiddenSettings = exportOverlay.getOverlaySettings(1_500_000L)
+        assertEquals(0f, hiddenSettings.alphaScale, 0.001f)
+        val midSettings = exportOverlay.getOverlaySettings(5_000_000L)
+        assertEquals(mid.alpha, midSettings.alphaScale, 0.01f)
+        assertEquals(mid.x, midSettings.backgroundFrameAnchor.first, 0.01f)
+        assertEquals(mid.y, midSettings.backgroundFrameAnchor.second, 0.01f)
+        exportOverlay.release()
+    }
+
+    @Test
+    fun phase2_schemaV3Compatibility_preservedAcrossMixedMediaPipAudioAndCaptions() {
+        assertEquals("Schema version must stay 3 in Phase 2", 3, PROJECT_SCHEMA_VERSION)
+        val vm = EditorViewModel(app)
+        try {
+            val photo = Clip(
+                id = 1L,
+                uri = Uri.parse("content://media/photo/p1"),
+                durationMs = 60_000L,
+                width = 1080,
+                height = 1920,
+                startMs = 0L,
+                endMs = 3_500L,
+                isImage = true,
+                anim = Anim.ZoomIn,
+                maskShape = MaskShape.Circle,
+                transitionType = TransitionType.FlashWhite,
+                transitionMs = 400L,
+                layers = listOf(
+                    TextLayer(
+                        id = 10L,
+                        text = "Photo Intro",
+                        template = CaptionTemplate.KaraokeHighlight,
+                        words = SrtCodec.buildWordTimings("Photo Intro")
+                    )
+                )
+            )
+            val video = Clip(2L, Uri.parse("content://media/video/v2"), 6_000L, 1920, 1080)
+            val pip = PipClip(3L, Uri.parse("content://media/pip/p3"), "Overlay", 4_000L, 720, 1280, chromaKeyEnabled = true, blendMode = BlendModeType.Screen)
+            val audio = AudioTrack(4L, Uri.parse("content://media/audio/a4"), "Track", duckingAmount = 0.5f, volumePoints = listOf(VolumePoint(0f, 1f), VolumePoint(1f, 0.5f)))
+
+            vm.clips = listOf(photo, video)
+            vm.pipClips = listOf(pip)
+            vm.audioTracks = listOf(audio)
+
+            val json = org.json.JSONObject(vm.serializeProjectJson())
+            assertEquals(3, json.getInt("schemaVersion"))
+            val clipsArr = json.getJSONArray("clips")
+            assertEquals(2, clipsArr.length())
+            val restoredPhoto = clipFromJson(clipsArr.getJSONObject(0))
+            assertTrue(restoredPhoto.isImage)
+            assertEquals(MaskShape.Circle, restoredPhoto.maskShape)
+            assertEquals(TransitionType.FlashWhite, restoredPhoto.transitionType)
+            assertEquals(1, restoredPhoto.layers.size)
+            val restoredPip = pipFromJson(json.getJSONArray("pips").getJSONObject(0))
+            assertTrue(restoredPip.chromaKeyEnabled)
+            assertEquals(BlendModeType.Screen, restoredPip.blendMode)
+            val restoredAudio = audioFromJson(json.getJSONArray("audio").getJSONObject(0))
+            assertEquals(0.5f, restoredAudio.duckingAmount, 0.001f)
+            assertEquals(2, restoredAudio.volumePoints.size)
+        } finally {
+            vm.multiPipController.releaseExtraPlayers()
+            vm.multiAudioEngine.releaseExtraPlayers()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
 }
+
 
 
 

@@ -181,7 +181,9 @@ fun TimelineView(
             val offDp = with(density) { v.toDp().value }
             val idx = startsNow.indexOfLast { it <= offDp }.coerceAtLeast(0)
             val frac = ((offDp - startsNow[idx]) / widthsNow[idx].coerceAtLeast(1f)).coerceIn(0f, 1f)
-            vm.scrubTo(cl[idx], (frac * cl[idx].trimmedMs).toLong())
+            val targetClip = cl[idx]
+            val span = if (targetClip.isImage) targetClip.outputMs else targetClip.trimmedMs
+            vm.scrubTo(targetClip, (frac * span).toLong())
         }
     }
 
@@ -520,7 +522,8 @@ private fun TimelinePlayheadSync(
     val sel = vm.selected
     val selIdx = vm.clips.indexOfFirst { it.id == vm.selectedId }
     val targetPx = if (sel != null && selIdx in starts.indices && selIdx in widths.indices) {
-        val frac = if (sel.isImage) 0f else (pos.toFloat() / sel.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val denom = (if (sel.isImage) sel.outputMs else sel.trimmedMs).coerceAtLeast(1)
+        val frac = (pos.toFloat() / denom).coerceIn(0f, 1f)
         with(density) { (starts[selIdx] + widths[selIdx] * frac).dp.roundToPx() }
     } else 0
 
@@ -920,8 +923,9 @@ private fun ClipTile(
                     } else if (!sel) {
                         vm.selectedId = c.id
                         vm.stopPlayAll()
-                    } else if (!c.isImage) {
-                        vm.scrubTo(c, ((off.x / size.width) * c.trimmedMs).toLong())
+                    } else {
+                        val span = if (c.isImage) c.outputMs else c.trimmedMs
+                        vm.scrubTo(c, ((off.x / size.width) * span).toLong())
                     }
                 }
             }

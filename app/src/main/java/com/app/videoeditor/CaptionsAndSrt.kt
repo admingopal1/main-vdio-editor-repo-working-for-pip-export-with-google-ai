@@ -301,14 +301,104 @@ object CaptionBitmapFactory {
 }
 
 /**
+ * Deterministic caption visual & word-highlight state at a specific clip-relative timestamp.
+ * Shared 1:1 between live preview ([GlobalCaptionOverlayHost]) and MP4 export ([createRichTextOverlay]).
+ */
+data class CaptionRenderState(
+    val visible: Boolean,
+    val alpha: Float,
+    val scale: Float,
+    val x: Float,
+    val y: Float,
+    val rotation: Float,
+    val activeWordIndex: Int
+)
+
+/**
+ * Evaluates a [TextLayer]'s exact visibility, entry animation, keyframe motion, and active
+ * karaoke/typewriter word index at [localOutputMs] inside a clip of duration [clipOutputMs].
+ */
+fun evaluateCaptionState(
+    layer: TextLayer,
+    clipOutputMs: Long,
+    localOutputMs: Long
+): CaptionRenderState {
+    val totalMs = clipOutputMs.coerceAtLeast(1L)
+    val startMs = (layer.startFrac * totalMs).toLong()
+    val endMs = (layer.endFrac * totalMs).toLong().coerceAtLeast(startMs + 1L)
+    val relMs = localOutputMs.coerceAtLeast(0L)
+    val visible = relMs in startMs..endMs
+    val words = if (layer.words.isNotEmpty()) layer.words else SrtCodec.buildWordTimings(layer.text)
+    val isWordAnimated = words.size > 1 &&
+        (layer.template == CaptionTemplate.KaraokeHighlight || layer.anim == TextAnim.Typewriter)
+
+    if (!visible) {
+        return CaptionRenderState(
+            visible = false,
+            alpha = 0f,
+            scale = layer.scale * 0.45f,
+            x = layer.x,
+            y = layer.y,
+            rotation = layer.rotation,
+            activeWordIndex = -1
+        )
+    }
+
+    val spanMs = (endMs - startMs).coerceAtLeast(1L)
+    val localFrac = ((relMs - startMs).toFloat() / spanMs).coerceIn(0f, 1f)
+    var alpha = 1f
+    var scale = layer.scale * 0.45f
+    var x = layer.x
+    var y = layer.y
+    var rot = layer.rotation
+
+    if (layer.keyframes.isNotEmpty()) {
+        val kf = interpKeyframes(layer.keyframes, localFrac)
+        x = (x + kf.x).coerceIn(-1.2f, 1.2f)
+        y = (y + kf.y).coerceIn(-1.2f, 1.2f)
+        scale *= kf.scale.coerceIn(0.1f, 3f)
+        rot += kf.rotation
+        alpha *= kf.opacity.coerceIn(0f, 1f)
+    }
+
+    val animMs = 420L
+    val a = ((relMs - startMs).toFloat() / animMs).coerceIn(0f, 1f)
+    when (layer.anim) {
+        TextAnim.Fade -> alpha *= a
+        TextAnim.Pop -> scale *= (0.55f + 0.45f * a)
+        TextAnim.Bounce -> {
+            val bounceScale = when {
+                a < 0.6f -> 0.35f + (a / 0.6f) * 0.85f
+                a < 0.82f -> 1.20f - ((a - 0.6f) / 0.22f) * 0.28f
+                else -> 0.92f + ((a - 0.82f) / 0.18f) * 0.08f
+            }
+            scale *= bounceScale
+        }
+        TextAnim.SlideUp -> y -= 0.22f * (1f - a)
+        TextAnim.Typewriter, TextAnim.None -> {}
+    }
+
+    val wordIdx = if (isWordAnimated) {
+        words.indexOfLast { it.startFrac <= localFrac }.coerceIn(0, words.lastIndex)
+    } else -1
+
+    return CaptionRenderState(
+        visible = true,
+        alpha = alpha.coerceIn(0f, 1f),
+        scale = scale,
+        x = x,
+        y = y,
+        rotation = rot,
+        activeWordIndex = wordIdx
+    )
+}
+
+/**
  * Media3 BitmapOverlay that animates visibility, entry motion (including Bounce), text keyframes,
  * rotation, and word-by-word karaoke highlighting cleanly across timestamps during export and live preview.
  */
 fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport: Boolean): TextureOverlay {
-    val totalUs = (clip.outputMs * 1000L).coerceAtLeast(1L)
-    val startUs = (layer.startFrac * totalUs).toLong()
-    val endUs = (layer.endFrac * totalUs).toLong()
-    val animUs = 420_000L
+    val clipOutputMs = clip.outputMs.coerceAtLeast(1L)
     val words = if (layer.words.isNotEmpty()) layer.words else SrtCodec.buildWordTimings(layer.text)
     val isWordAnimated = forExport && words.size > 1 &&
         (layer.template == CaptionTemplate.KaraokeHighlight || layer.anim == TextAnim.Typewriter)
@@ -327,10 +417,9 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
                 return CaptionBitmapFactory.render(ctx, layer, -1).also { staticBmp = it }
             }
             if (baseTs < 0L) baseTs = presentationTimeUs
-            val rel = (presentationTimeUs - baseTs).coerceAtLeast(0L)
-            val span = (endUs - startUs).coerceAtLeast(1L)
-            val localFrac = ((rel - startUs).toFloat() / span).coerceIn(0f, 1f)
-            val wordIdx = words.indexOfLast { it.startFrac <= localFrac }.coerceIn(0, words.lastIndex)
+            val relMs = ((presentationTimeUs - baseTs).coerceAtLeast(0L)) / 1000L
+            val state = evaluateCaptionState(layer, clipOutputMs, relMs)
+            val wordIdx = state.activeWordIndex.coerceIn(0, words.lastIndex)
             if (wordIdx != lastWordIdx || cachedWordBmp == null || cachedWordBmp?.isRecycled == true) {
                 lastWordIdx = wordIdx
                 // Recycle the bitmap from 2 words ago (safe: GL already uploaded previous frame)
@@ -360,46 +449,15 @@ fun createRichTextOverlay(ctx: Context, clip: Clip, layer: TextLayer, forExport:
                     .build()
             }
             if (baseTs < 0L) baseTs = presentationTimeUs
-            val rel = (presentationTimeUs - baseTs).coerceAtLeast(0L)
-            val visible = rel in startUs..endUs
-            var alpha = if (visible) 1f else 0f
-            var scale = layer.scale * 0.45f
-            var x = layer.x
-            var y = layer.y
-            var rot = layer.rotation
-            if (visible) {
-                val span = (endUs - startUs).coerceAtLeast(1L)
-                val localFrac = ((rel - startUs).toFloat() / span).coerceIn(0f, 1f)
-                if (layer.keyframes.isNotEmpty()) {
-                    val kf = interpKeyframes(layer.keyframes, localFrac)
-                    x = (x + kf.x).coerceIn(-1.2f, 1.2f)
-                    y = (y + kf.y).coerceIn(-1.2f, 1.2f)
-                    scale *= kf.scale.coerceIn(0.1f, 3f)
-                    rot += kf.rotation
-                    alpha *= kf.opacity.coerceIn(0f, 1f)
-                }
-                val a = ((rel - startUs).toFloat() / animUs).coerceIn(0f, 1f)
-                when (layer.anim) {
-                    TextAnim.Fade -> alpha *= a
-                    TextAnim.Pop -> scale *= (0.55f + 0.45f * a)
-                    TextAnim.Bounce -> {
-                        val bounceScale = when {
-                            a < 0.6f -> 0.35f + (a / 0.6f) * 0.85f
-                            a < 0.82f -> 1.20f - ((a - 0.6f) / 0.22f) * 0.28f
-                            else -> 0.92f + ((a - 0.82f) / 0.18f) * 0.08f
-                        }
-                        scale *= bounceScale
-                    }
-                    TextAnim.SlideUp -> y -= 0.22f * (1f - a)
-                    TextAnim.Typewriter, TextAnim.None -> {}
-                }
-            }
+            val relMs = ((presentationTimeUs - baseTs).coerceAtLeast(0L)) / 1000L
+            val state = evaluateCaptionState(layer, clipOutputMs, relMs)
             return OverlaySettings.Builder()
-                .setBackgroundFrameAnchor(x, y)
-                .setScale(scale, scale)
-                .setRotationDegrees(rot)
-                .setAlphaScale(alpha)
+                .setBackgroundFrameAnchor(state.x, state.y)
+                .setScale(state.scale, state.scale)
+                .setRotationDegrees(state.rotation)
+                .setAlphaScale(state.alpha)
                 .build()
         }
     }
 }
+

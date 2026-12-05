@@ -142,14 +142,20 @@ fun EditorScreen(vm: EditorViewModel) {
             return@LaunchedEffect
         }
         while (true) {
+            if (vm.isPhotoPlaying) {
+                // Photo playback ticker in EditorViewModel drives smooth 30fps clock, PiP & multi-audio sync
+                delay(48)
+                if (!vm.isPlaybackActive) break
+                continue
+            }
             val posNow = vm.player.currentPosition.coerceAtLeast(0L)
             val projNow = if (vm.previewAll) vm.projectPositionMs() else vm.currentProjectCursorMs()
-            val playingNow = vm.player.isPlaying
+            val playingNow = vm.isPlaybackActive
             vm.playbackClock.update(posNow, projNow, playingNow)
             vm.syncPipPlayback(projNow, playingNow)
             vm.syncAudioPreview(projNow, playingNow)
             if (!playingNow) break
-            delay(64)
+            delay(48)
         }
     }
 
@@ -157,14 +163,14 @@ fun EditorScreen(vm: EditorViewModel) {
         view.keepScreenOn = vm.export is ExportState.Running || isPlaying
     }
 
-    // Apply clip preview & paused scrub keyframe evaluation
+    // Apply clip preview & paused scrub keyframe evaluation (and live animations/transitions during playback)
     LaunchedEffect(clip, vm.bypassGrading) {
         if (clip != null) {
             delay(60)
             val posMs = vm.playbackClock.positionMs
             val frac = if (clip.keyframes.isNotEmpty() && !vm.playbackClock.isPlaying && !clip.isImage)
                 (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f) else -1f
-            vm.applyPreview(clip, frac)
+            vm.applyPreview(clip, frac, liveAnimate = vm.isPlaybackActive)
         }
     }
     LaunchedEffect(clip?.id, clip?.keyframes, isPlaying) {
@@ -172,12 +178,15 @@ fun EditorScreen(vm: EditorViewModel) {
             snapshotFlow { vm.playbackClock.positionMs / 80L }.collect {
                 val posMs = vm.playbackClock.positionMs
                 val frac = (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
-                vm.applyPreview(clip, frac)
+                vm.applyPreview(clip, frac, liveAnimate = false)
             }
         }
     }
-    LaunchedEffect(vm.selectedPip) {
+    LaunchedEffect(vm.pipClips, vm.selectedPip) {
         vm.applyPipPreview(vm.selectedPip)
+    }
+    LaunchedEffect(vm.audioTracks) {
+        vm.syncAudioPreview(vm.currentProjectCursorMs(), vm.isPlaybackActive)
     }
     LaunchedEffect(vm.clips.map { Triple(it.id, it.startMs, it.endMs) }, vm.audioTracks.map { it.uri }, vm.pipClips.map { it.uri }) {
         vm.clips.filter { !it.isImage }.forEach {
@@ -390,6 +399,10 @@ fun EditorScreen(vm: EditorViewModel) {
                                 vm.selectedPipId = pid
                                 vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
                                 tool = Tool.Pip
+                            },
+                            onSelectCaption = { lid ->
+                                vm.selectedLayerId = lid
+                                tool = Tool.Text
                             }
                         )
                         TransportScrubBar(
@@ -452,6 +465,10 @@ fun EditorScreen(vm: EditorViewModel) {
                         vm.selectedPipId = pid
                         vm.pipClips.firstOrNull { it.id == pid }?.let { vm.applyPipPreview(it) }
                         tool = Tool.Pip
+                    },
+                    onSelectCaption = { lid ->
+                        vm.selectedLayerId = lid
+                        tool = Tool.Text
                     }
                 )
                 TransportScrubBar(
@@ -610,7 +627,7 @@ private fun TransportScrubBar(
     ) {
         IconButton(
             onClick = { vm.togglePlay() },
-            enabled = vm.previewAll || (clip != null && !clip.isImage),
+            enabled = vm.previewAll || clip != null,
             modifier = Modifier.testTag("play_pause_button")
         ) {
             Icon(
@@ -621,7 +638,7 @@ private fun TransportScrubBar(
         }
         IconButton(
             onClick = { vm.playAll() },
-            enabled = vm.clips.any { !it.isImage },
+            enabled = vm.clips.isNotEmpty(),
             modifier = Modifier.testTag("play_all_button")
         ) {
             Icon(Icons.Rounded.SkipNext, contentDescription = "Play full timeline", tint = colors.tallyAccent)
@@ -633,8 +650,8 @@ private fun TransportScrubBar(
                 modifier = Modifier.weight(1f),
                 colors = SliderDefaults.colors(thumbColor = colors.tallyAccent, activeTrackColor = colors.tallyAccent)
             )
-        } else if (clip != null && !clip.isImage) {
-            val dur = clip.trimmedMs.coerceAtLeast(1)
+        } else if (clip != null) {
+            val dur = (if (clip.isImage) clip.outputMs else clip.trimmedMs).coerceAtLeast(1)
             Slider(
                 value = pos.coerceIn(0, dur).toFloat() / dur,
                 onValueChange = { vm.scrubTo(clip, (it * dur).toLong()) },

@@ -812,7 +812,7 @@ fun createPipBitmapOverlay(
     }
 }
 
-/** Visual effects for one clip. Time-based effects (animation, fade, transitions, PiP overlays) and speed are export-only. */
+/** Visual effects for one clip. Supports full parity for export and live animated preview. */
 fun buildVideoEffects(
     ctx: Context,
     c: Clip,
@@ -828,7 +828,8 @@ fun buildVideoEffects(
     pipFallbacks: Map<Long, Bitmap> = emptyMap(),
     bypassGrading: Boolean = false,
     canvasBackground: CanvasBackground = CanvasBackground(),
-    fillFrame: Boolean = false
+    fillFrame: Boolean = false,
+    liveAnimatePreview: Boolean = false
 ): List<Effect> {
     val l = mutableListOf<Effect>()
     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
@@ -844,8 +845,8 @@ fun buildVideoEffects(
             .setScale(sx, sy)
             .build()
     }
-    if (forExport) animEffect(c)?.let { l += it }
-    l += kfEffects(c, kfFrac, forExport)
+    if (forExport || liveAnimatePreview) animEffect(c)?.let { l += it }
+    l += kfEffects(c, kfFrac, forExport || (liveAnimatePreview && kfFrac < 0f))
 
     if (!bypassGrading) {
         if (c.brightness != 0f) l += Brightness(c.brightness)
@@ -949,7 +950,7 @@ fun buildVideoEffects(
         }
     }
 
-    if (forExport) l += transitionAndFadeEffects(c)
+    if (forExport || liveAnimatePreview) l += transitionAndFadeEffects(c)
     if (forExport && fps > 0) l += FrameDropEffect.createDefaultFrameDropEffect(fps.toFloat())
     if (presentation != null) l += presentation
 
@@ -979,7 +980,9 @@ fun buildVideoEffects(
             )
         }
     }
-    allOverlays += textOverlays(ctx, c, forExport)
+    if (forExport) {
+        allOverlays += textOverlays(ctx, c, forExport = true)
+    }
     if (allOverlays.isNotEmpty()) {
         l += OverlayEffect(ImmutableList.copyOf<TextureOverlay>(allOverlays))
     }
