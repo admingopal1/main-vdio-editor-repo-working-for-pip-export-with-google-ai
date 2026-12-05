@@ -1898,6 +1898,319 @@ class VideoEditorSuiteTest {
             vm.audioPreviewPlayer.release()
         }
     }
+
+    // =========================================================================
+    // PHASE 3A REGRESSION TESTS: Professional Keyframe Graph Editor
+    // =========================================================================
+
+    @Test
+    fun phase3a_keyframeInterpolation_linearEaseInEaseOutEaseInOutAndBezierAccuracy() {
+        val linearKfs = listOf(Keyframe(0f, x = 0f, scale = 1f, ease = Ease.Linear), Keyframe(1f, x = 1f, scale = 2f))
+        assertEquals(0.25f, KeyframeGraphEngine.evaluateProperty(linearKfs, KeyframeProperty.PosX, 0.25f), 0.0001f)
+        assertEquals(1.50f, KeyframeGraphEngine.evaluateProperty(linearKfs, KeyframeProperty.Scale, 0.50f), 0.0001f)
+
+        val easeInKfs = listOf(Keyframe(0f, x = 0f, ease = Ease.EaseIn), Keyframe(1f, x = 1f))
+        val easeIn25 = KeyframeGraphEngine.evaluateProperty(easeInKfs, KeyframeProperty.PosX, 0.25f)
+        assertEquals(0.0625f, easeIn25, 0.001f)
+        assertTrue("EaseIn at t=0.25 must lag behind linear", easeIn25 < 0.25f)
+
+        val easeOutKfs = listOf(Keyframe(0f, x = 0f, ease = Ease.EaseOut), Keyframe(1f, x = 1f))
+        val easeOut25 = KeyframeGraphEngine.evaluateProperty(easeOutKfs, KeyframeProperty.PosX, 0.25f)
+        assertEquals(0.4375f, easeOut25, 0.001f)
+        assertTrue("EaseOut at t=0.25 must lead ahead of linear", easeOut25 > 0.25f)
+
+        val smoothKfs = listOf(Keyframe(0f, rotation = 0f, ease = Ease.Smooth), Keyframe(1f, rotation = 100f))
+        assertEquals(0f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0f), 0.001f)
+        assertEquals(50f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.5f), 0.001f)
+        assertEquals(100f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 1f), 0.001f)
+        assertTrue("Ease In-Out at t=0.2 must be slower than linear", KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.2f) < 20f)
+        assertTrue("Ease In-Out at t=0.8 must be faster than linear", KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.8f) > 80f)
+
+        // Cubic Bézier overshoot curve (cy1 = 1.35f) must overshoot past target before settling at 1.0
+        val overshoot = BEZIER_CURVE_PRESETS.first { it.id == "overshoot" }
+        val bezierKfs = listOf(
+            Keyframe(0f, scale = 1f, ease = Ease.Bezier, cx1 = overshoot.cx1, cy1 = overshoot.cy1, cx2 = overshoot.cx2, cy2 = overshoot.cy2),
+            Keyframe(1f, scale = 2f)
+        )
+        val sampled = KeyframeGraphEngine.sampleCurve(bezierKfs, KeyframeProperty.Scale, sampleCount = 64)
+        assertTrue("Sampled curve must include start and end points", sampled.first().first == 0f && sampled.last().first == 1f)
+        assertEquals(1f, sampled.first().second, 0.001f)
+        assertEquals(2f, sampled.last().second, 0.001f)
+        assertTrue("Overshoot Bézier curve must exceed target scale=2.0 mid-segment", sampled.any { it.second > 2.02f })
+    }
+
+    @Test
+    fun phase3a_keyframeGraphOperations_addMoveTimestampDuplicateDeleteReverseAndNavigation() {
+        var (list, sel) = KeyframeGraphEngine.upsertAt(emptyList(), 0.2f)
+        assertEquals(1, list.size)
+        assertEquals(0, sel)
+        val r2 = KeyframeGraphEngine.upsertAt(list, 0.8f)
+        list = r2.first; sel = r2.second
+        assertEquals(2, list.size)
+        assertEquals(1, sel)
+
+        // Drag keyframe #1 BEFORE keyframe #0 -> selection index must follow dragged node
+        val rEdit = KeyframeGraphEngine.updateAt(list, 1) { it.copy(scale = 2.4f, ease = Ease.EaseIn) }
+        list = rEdit.first
+        val rDragPast = KeyframeGraphEngine.updateAt(list, 1) { it.copy(t = 0.05f) }
+        list = rDragPast.first
+        assertEquals("Dragged node moving past neighbor must track to index 0", 0, rDragPast.second)
+        assertEquals(2.4f, list[0].scale, 0.001f)
+        assertEquals(0.05f, list[0].t, 0.001f)
+
+        // Exact millisecond timestamp move & parser/formatter round-trip
+        val durMs = 10_000L
+        val rMove = KeyframeGraphEngine.moveTimestampMs(list, 0, targetMs = 4_250L, durationMs = durMs)
+        list = rMove.first
+        val movedIdx = rMove.second
+        assertEquals(1, movedIdx)
+        assertEquals(4_250L, KeyframeGraphEngine.fracToTimestampMs(list[movedIdx].t, durMs))
+        assertEquals("00:04.250", KeyframeGraphEngine.formatTimestampPrecise(4_250L))
+        assertEquals(4_250L, KeyframeGraphEngine.parseTimestampMs("00:04.250"))
+        assertEquals(1_250L, KeyframeGraphEngine.parseTimestampMs("1.25s"))
+        assertEquals(750L, KeyframeGraphEngine.parseTimestampMs("750ms"))
+        assertNull(KeyframeGraphEngine.parseTimestampMs("not_a_time"))
+
+        // Prev / Next navigation from playhead positions
+        assertNull(KeyframeGraphEngine.findPreviousIndex(list, 0.1f))
+        assertEquals(0, KeyframeGraphEngine.findNextIndex(list, 0.1f))
+        assertEquals(0, KeyframeGraphEngine.findPreviousIndex(list, 0.30f))
+        assertEquals(1, KeyframeGraphEngine.findNextIndex(list, 0.30f))
+        assertEquals(1, KeyframeGraphEngine.findPreviousIndex(list, 0.90f))
+        assertNull(KeyframeGraphEngine.findNextIndex(list, 0.90f))
+
+        // Duplicate near 1.0f must shift cleanly without colliding on an existing node
+        val rEnd = KeyframeGraphEngine.upsertAt(list, 1.0f)
+        val rDup = KeyframeGraphEngine.duplicateAt(rEnd.first, rEnd.second)
+        assertEquals(rEnd.first.size + 1, rDup.first.size)
+        val dupT = rDup.first[rDup.second].t
+        assertTrue("Duplicate of t=1.0 keyframe must shift left below 1.0, got $dupT", dupT < 1.0f)
+
+        // Reverse must invert timestamps AND mirror EaseIn <-> EaseOut + Bézier control points
+        val asym = listOf(
+            Keyframe(0.1f, x = -0.5f, ease = Ease.EaseIn),
+            Keyframe(0.5f, x = 0.2f, ease = Ease.Bezier, cx1 = 0.1f, cy1 = 0.8f, cx2 = 0.4f, cy2 = 0.9f),
+            Keyframe(0.9f, x = 0.8f, ease = Ease.Linear)
+        )
+        val rev = KeyframeGraphEngine.reverseList(asym)
+        assertEquals(0.1f, rev[0].t, 0.001f)
+        assertEquals(0.8f, rev[0].x, 0.001f)
+        assertEquals(Ease.Bezier, rev[0].ease)
+        assertEquals(0.6f, rev[0].cx1, 0.001f)
+        assertEquals(0.1f, rev[0].cy1, 0.001f)
+        assertEquals(Ease.EaseOut, rev[1].ease)
+        assertEquals(-0.5f, rev[2].x, 0.001f)
+
+        // Delete clamps next selection safely
+        val rDel = KeyframeGraphEngine.deleteAt(rev, 2)
+        assertEquals(2, rDel.first.size)
+        assertEquals(1, rDel.second)
+    }
+
+    @Test
+    fun phase3a_viewModelClipPipCaptionKeyframes_playheadSyncSeekingAndPhotoSupport() {
+        val vm = EditorViewModel(app)
+        try {
+            val photoClip = Clip(
+                id = 101L,
+                uri = Uri.parse("content://media/photo/p101"),
+                durationMs = 60_000L,
+                width = 1080,
+                height = 1920,
+                startMs = 0L,
+                endMs = 4_000L,
+                isImage = true,
+                layers = listOf(
+                    TextLayer(id = 301L, text = "Hello Graph", startFrac = 0.25f, endFrac = 0.75f)
+                )
+            )
+            val pip = PipClip(
+                id = 201L,
+                uri = Uri.parse("content://media/pip/p201"),
+                label = "Overlay",
+                durationMs = 4_000L,
+                width = 720,
+                height = 720,
+                offsetMs = 1_000L,
+                startMs = 0L,
+                endMs = 2_000L
+            )
+            vm.clips = listOf(photoClip)
+            vm.selectedId = photoClip.id
+            vm.pipClips = listOf(pip)
+            vm.selectedPipId = pip.id
+            vm.selectedLayerId = 301L
+
+            // Photo clip must honor exact playhead fraction when adding keyframes (Phase 3A bugfix)
+            vm.seekToClipFrac(photoClip, 0.50f)
+            assertEquals(2_000L, vm.playbackClock.positionMs)
+            val addedPhotoIdx = vm.upsertClipKeyframe(0.50f)
+            assertEquals(0, addedPhotoIdx)
+            assertEquals(0.50f, vm.selected!!.keyframes[0].t, 0.001f)
+
+            val dupPhotoIdx = vm.duplicateClipKeyframeTracked(0)
+            assertEquals(2, vm.selected!!.keyframes.size)
+            assertEquals(1, dupPhotoIdx)
+            vm.reverseKeyframes()
+            assertEquals(2, vm.selected!!.keyframes.size)
+
+            // PiP keyframes: upsert, tracked update across sort order, seek sync
+            val pIdx0 = vm.upsertPipKeyframe(pip.id, 0.2f)
+            val pIdx1 = vm.upsertPipKeyframe(pip.id, 0.8f)
+            assertEquals(0, pIdx0)
+            assertEquals(1, pIdx1)
+            val trackedPip = vm.updatePipKeyframeTracked(pip.id, 1) { it.copy(t = 0.05f, scale = 1.6f) }
+            assertEquals(0, trackedPip)
+            assertEquals(1.6f, vm.selectedPip!!.keyframes[0].scale, 0.001f)
+
+            vm.seekToPipFrac(vm.selectedPip!!, 0.50f)
+            assertEquals(2_000L, vm.playbackClock.projectPositionMs)
+
+            // Caption keyframes: upsert, seek within layer window (0.25..0.75 of 4000ms -> 1000..3000ms), copy/clear/paste
+            val tIdx = vm.upsertTextKeyframe(301L, 0.0f)
+            assertEquals(0, tIdx)
+            vm.upsertTextKeyframe(301L, 1.0f)
+            vm.updateTextKeyframeTracked(301L, 1) { it.copy(rotation = 45f, opacity = 0.5f) }
+            vm.seekToCaptionFrac(vm.selected!!, vm.selected!!.layers.first(), 0.50f)
+            assertEquals(2_000L, vm.playbackClock.positionMs)
+
+            vm.copyTextKeyframes(301L)
+            vm.clearTextKeyframes(301L)
+            assertTrue(vm.selected!!.layers.first().keyframes.isEmpty())
+            vm.pasteTextKeyframes(301L)
+            assertEquals(2, vm.selected!!.layers.first().keyframes.size)
+        } finally {
+            vm.multiPipController.releaseExtraPlayers()
+            vm.multiAudioEngine.releaseExtraPlayers()
+            vm.player.release()
+            vm.pipPlayer.release()
+            vm.audioPreviewPlayer.release()
+        }
+    }
+
+    @Test
+    fun phase3a_previewAndExportParity_clipPhotoPipAndCaptionKeyframeEvaluation() {
+        val kfs = listOf(
+            Keyframe(0f, x = -0.4f, y = 0.2f, scale = 0.8f, rotation = -30f, opacity = 0.4f, ease = Ease.Bezier, cx1 = 0.25f, cy1 = 0.1f, cx2 = 0.25f, cy2 = 1f),
+            Keyframe(1f, x = 0.4f, y = -0.2f, scale = 1.6f, rotation = 30f, opacity = 1.0f)
+        )
+        // 1. Video clip: Export matrix at t=0.5 matches paused scrub preview at kfFrac=0.5 AND live preview resuming at liveStartFrac=0.5
+        val videoClip = Clip(
+            id = 401L,
+            uri = Uri.parse("content://media/v/401"),
+            durationMs = 8_000L,
+            width = 1920,
+            height = 1080,
+            startMs = 0L,
+            endMs = 4_000L,
+            speed = 2f,
+            keyframes = kfs
+        )
+        val exportEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = true)
+        val scrubEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = false, kfFrac = 0.5f)
+        val liveResumeEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = false, kfFrac = -1f, liveAnimatePreview = true, liveStartFrac = 0.5f)
+
+        val exportMat = exportEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
+        val scrubMat = scrubEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
+        val liveMat = liveResumeEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
+
+        exportMat.getMatrix(0L)
+        val mExport = FloatArray(9).also { exportMat.getMatrix(1_000_000L).getValues(it) }
+        val mScrub = FloatArray(9).also { scrubMat.getMatrix(0L).getValues(it) }
+        val mLiveResume = FloatArray(9).also { liveMat.getMatrix(500_000L).getValues(it) }
+        for (i in 0 until 9) {
+            assertEquals("Video export vs scrub matrix[$i] mismatch", mExport[i], mScrub[i], 0.002f)
+            assertEquals("Video export vs mid-clip live resume matrix[$i] mismatch", mExport[i], mLiveResume[i], 0.002f)
+        }
+
+        // 2. Photo clip: Photo preview transform at t=0.5 matches KeyframeGraphEngine.evaluate(kfs, 0.5f)
+        val photoClip = videoClip.copy(id = 402L, isImage = true, speed = 1f, startMs = 0L, endMs = 4_000L)
+        val expectedKf = KeyframeGraphEngine.evaluate(kfs, 0.5f)
+        val photoXf = PlaybackSyncEngine.evaluatePhotoPreviewTransform(photoClip, 2_000L)
+        assertEquals(expectedKf.scale, photoXf.scaleX, 0.001f)
+        assertEquals(expectedKf.scale, photoXf.scaleY, 0.001f)
+        assertEquals(-expectedKf.rotation, photoXf.rotationDeg, 0.01f)
+        assertEquals(expectedKf.opacity, photoXf.alpha, 0.001f)
+
+        // 3. PiP layer: PreviewCanvas (evaluatePipTransform) vs Export (evaluatePipOverlaySettings) match 1:1
+        val pip = PipClip(
+            id = 403L,
+            uri = Uri.parse("content://media/p/403"),
+            label = "AnimatedPiP",
+            durationMs = 4_000L,
+            width = 1080,
+            height = 1080,
+            offsetMs = 1_000L,
+            startMs = 0L,
+            endMs = 4_000L,
+            x = 0.1f,
+            y = -0.1f,
+            scale = 0.5f,
+            rotation = 10f,
+            opacity = 0.9f,
+            keyframes = kfs
+        )
+        val previewPip = KeyframeGraphEngine.evaluatePipTransform(pip, timelineMs = 3_000L)
+        val exportPip = evaluatePipOverlaySettings(pip, presentationTimeUs = 3_000_000L)
+        assertTrue(previewPip.visible)
+        assertEquals(previewPip.x, exportPip.backgroundFrameAnchor.first, 0.001f)
+        assertEquals(previewPip.y, exportPip.backgroundFrameAnchor.second, 0.001f)
+        assertEquals(previewPip.scale, exportPip.scale.first, 0.001f)
+        assertEquals(previewPip.rotation, exportPip.rotationDegrees, 0.01f)
+        assertEquals(previewPip.opacity, exportPip.alphaScale, 0.001f)
+
+        // 4. Caption layer: preview evaluateCaptionState vs export BitmapOverlay settings parity
+        val layer = TextLayer(id = 404L, text = "Graph Parity", startFrac = 0f, endFrac = 1f, keyframes = kfs)
+        val capClip = photoClip.copy(layers = listOf(layer))
+        val capPreview = evaluateCaptionState(layer, capClip.outputMs, 2_000L)
+        val capExportOverlay = createRichTextOverlay(app, capClip, layer, forExport = true) as androidx.media3.effect.BitmapOverlay
+        capExportOverlay.getOverlaySettings(0L)
+        val capExportSettings = capExportOverlay.getOverlaySettings(2_000_000L)
+        assertEquals(capPreview.x, capExportSettings.backgroundFrameAnchor.first, 0.01f)
+        assertEquals(capPreview.y, capExportSettings.backgroundFrameAnchor.second, 0.01f)
+        assertEquals(capPreview.rotation, capExportSettings.rotationDegrees, 0.05f)
+        assertEquals(capPreview.alpha, capExportSettings.alphaScale, 0.01f)
+        capExportOverlay.release()
+    }
+
+    @Test
+    fun phase3a_schemaV3BackwardCompatibility_preservesAllKeyframePropertiesAndBezierHandles() {
+        assertEquals("Schema version must remain 3 in Phase 3A", 3, PROJECT_SCHEMA_VERSION)
+        val richKfs = listOf(
+            Keyframe(0f, x = -0.5f, y = 0.3f, scale = 0.7f, rotation = -45f, opacity = 0.25f, ease = Ease.Bezier, cx1 = 0.34f, cy1 = 1.35f, cx2 = 0.64f, cy2 = 1.0f),
+            Keyframe(0.5f, x = 0.0f, y = 0.0f, scale = 1.2f, rotation = 15f, opacity = 0.9f, ease = Ease.Smooth),
+            Keyframe(1f, x = 0.6f, y = -0.4f, scale = 1.8f, rotation = 90f, opacity = 1.0f, ease = Ease.EaseOut)
+        )
+        val clip = Clip(
+            id = 501L,
+            uri = Uri.parse("content://media/v/501"),
+            durationMs = 5_000L,
+            width = 1920,
+            height = 1080,
+            keyframes = richKfs,
+            layers = listOf(TextLayer(id = 601L, text = "Title", keyframes = richKfs))
+        )
+        val pip = PipClip(
+            id = 701L,
+            uri = Uri.parse("content://media/p/701"),
+            label = "PiP",
+            durationMs = 3_000L,
+            width = 720,
+            height = 720,
+            keyframes = richKfs
+        )
+
+        val restoredClip = clipFromJson(clip.toJson())
+        val restoredPip = pipFromJson(pip.toJson())
+        assertEquals(3, restoredClip.keyframes.size)
+        assertEquals(Ease.Bezier, restoredClip.keyframes[0].ease)
+        assertEquals(0.34f, restoredClip.keyframes[0].cx1, 0.0001f)
+        assertEquals(1.35f, restoredClip.keyframes[0].cy1, 0.0001f)
+        assertEquals(Ease.Smooth, restoredClip.keyframes[1].ease)
+        assertEquals(3, restoredClip.layers.first().keyframes.size)
+        assertEquals(3, restoredPip.keyframes.size)
+        assertEquals(1.35f, restoredPip.keyframes[0].cy1, 0.0001f)
+    }
 }
 
 

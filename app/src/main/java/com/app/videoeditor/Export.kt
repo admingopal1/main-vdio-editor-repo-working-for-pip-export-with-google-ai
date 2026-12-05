@@ -135,31 +135,48 @@ private fun kfMatrix(c: Clip, k: Keyframe): Matrix {
     return m
 }
 
-/** Keyframe animation. Export animates over time; preview shows the values at the playhead. */
-private fun kfEffects(c: Clip, previewFrac: Float, forExport: Boolean): List<Effect> {
+/**
+ * Keyframe animation.
+ * - Export (`forExport = true`): animates over `c.outputMs` from `t = 0` via Media3 Transformer timestamps.
+ * - Live preview (`!forExport && liveAnimate && previewFrac < 0f`): animates over `c.trimmedMs` starting
+ *   from [liveStartFrac] so resuming playback mid-clip never visually jumps back to t=0.
+ * - Paused scrub preview (`previewFrac >= 0f`): freezes exact evaluated keyframe transform at [previewFrac].
+ */
+private fun kfEffects(
+    c: Clip,
+    previewFrac: Float,
+    forExport: Boolean,
+    liveAnimate: Boolean = false,
+    liveStartFrac: Float = 0f
+): List<Effect> {
     if (c.keyframes.isEmpty()) return emptyList()
     val kfs = c.keyframes.sortedBy { it.t }
     val out = mutableListOf<Effect>()
-    if (forExport) {
-        val total = (c.outputMs * 1000L).coerceAtLeast(1L)
+    if (forExport || (liveAnimate && previewFrac < 0f)) {
+        val totalUs = if (forExport) {
+            (c.outputMs * 1000L).coerceAtLeast(1L)
+        } else {
+            (c.trimmedMs * 1000L).coerceAtLeast(1L)
+        }
+        val startOffsetUs = if (forExport) 0L else (liveStartFrac.coerceIn(0f, 1f) * totalUs).toLong()
         val tb = TimeBase()
         out += object : MatrixTransformation {
             override fun getMatrix(presentationTimeUs: Long): Matrix {
-                val f = (tb.rel(presentationTimeUs).toFloat() / total).coerceIn(0f, 1f)
-                return kfMatrix(c, interpKeyframes(kfs, f))
+                val f = ((startOffsetUs + tb.rel(presentationTimeUs)).toFloat() / totalUs).coerceIn(0f, 1f)
+                return kfMatrix(c, KeyframeGraphEngine.evaluate(kfs, f))
             }
         }
         if (kfs.any { it.opacity != 1f }) {
             val tb2 = TimeBase()
             out += object : RgbMatrix {
                 override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
-                    val f = (tb2.rel(presentationTimeUs).toFloat() / total).coerceIn(0f, 1f)
-                    return diagMatrix(interpKeyframes(kfs, f).opacity)
+                    val f = ((startOffsetUs + tb2.rel(presentationTimeUs)).toFloat() / totalUs).coerceIn(0f, 1f)
+                    return diagMatrix(KeyframeGraphEngine.evaluate(kfs, f).opacity)
                 }
             }
         }
     } else if (previewFrac >= 0f) {
-        val k = interpKeyframes(kfs, previewFrac)
+        val k = KeyframeGraphEngine.evaluate(kfs, previewFrac)
         out += object : MatrixTransformation {
             override fun getMatrix(presentationTimeUs: Long): Matrix = kfMatrix(c, k)
         }
@@ -829,7 +846,8 @@ fun buildVideoEffects(
     bypassGrading: Boolean = false,
     canvasBackground: CanvasBackground = CanvasBackground(),
     fillFrame: Boolean = false,
-    liveAnimatePreview: Boolean = false
+    liveAnimatePreview: Boolean = false,
+    liveStartFrac: Float = 0f
 ): List<Effect> {
     val l = mutableListOf<Effect>()
     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
@@ -846,7 +864,7 @@ fun buildVideoEffects(
             .build()
     }
     if (forExport || liveAnimatePreview) animEffect(c)?.let { l += it }
-    l += kfEffects(c, kfFrac, forExport || (liveAnimatePreview && kfFrac < 0f))
+    l += kfEffects(c, kfFrac, forExport, liveAnimate = liveAnimatePreview, liveStartFrac = liveStartFrac)
 
     if (!bypassGrading) {
         if (c.brightness != 0f) l += Brightness(c.brightness)
@@ -1019,32 +1037,23 @@ fun volumeProcessor(v: Float): AudioProcessor = ChannelMixingAudioProcessor().ap
  * keyframe interpolation, and visibility windows.
  */
 fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlaySettings {
-    if (!pip.visible) {
-        return OverlaySettings.Builder().setAlphaScale(0f).setScale(0.001f, 0.001f).build()
-    }
-    val startUs = pip.offsetMs * 1000L
-    val durUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
-    val endUs = startUs + durUs
-    if (presentationTimeUs < startUs || presentationTimeUs > endUs) {
+    val eval = KeyframeGraphEngine.evaluatePipTransform(
+        pip = pip,
+        timelineMs = presentationTimeUs / 1000L,
+        allowSelectedPreviewWhenOutsideWindow = false
+    )
+    if (!eval.visible) {
         return OverlaySettings.Builder()
             .setAlphaScale(0f)
             .setScale(0.001f, 0.001f)
             .build()
     }
-    val frac = ((presentationTimeUs - startUs).toFloat() / durUs).coerceIn(0f, 1f)
-    val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
-    val x = (pip.x + (kf?.x ?: 0f)).coerceIn(-1.2f, 1.2f)
-    val y = (pip.y + (kf?.y ?: 0f)).coerceIn(-1.2f, 1.2f)
-    val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.05f, 2f)
-    val rot = pip.rotation + (kf?.rotation ?: 0f)
-    val alpha = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
-
     return OverlaySettings.Builder()
         .setOverlayFrameAnchor(0f, 0f)
-        .setBackgroundFrameAnchor(x, y)
-        .setScale(scale, scale)
-        .setRotationDegrees(rot)
-        .setAlphaScale(alpha)
+        .setBackgroundFrameAnchor(eval.x, eval.y)
+        .setScale(eval.scale, eval.scale)
+        .setRotationDegrees(eval.rotation)
+        .setAlphaScale(eval.opacity)
         .build()
 }
 

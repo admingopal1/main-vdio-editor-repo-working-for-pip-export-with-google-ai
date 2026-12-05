@@ -1,0 +1,2740 @@
+diff --git a/app/src/main/java/com/app/videoeditor/Model.kt b/app/src/main/java/com/app/videoeditor/Model.kt
+--- a/app/src/main/java/com/app/videoeditor/Model.kt
++++ b/app/src/main/java/com/app/videoeditor/Model.kt
+@@ -18,7 +18,7 @@
+ }
+ 
+ enum class Ease(val label: String) {
+-    Linear("Linear"), Smooth("Smooth"), EaseIn("Ease In"), EaseOut("Ease Out"), Bezier("Bézier")
++    Linear("Linear"), Smooth("Ease In-Out"), EaseIn("Ease In"), EaseOut("Ease Out"), Bezier("Bézier")
+ }
+ 
+ enum class TransitionType(val label: String) {
+diff --git a/app/src/main/java/com/app/videoeditor/Export.kt b/app/src/main/java/com/app/videoeditor/Export.kt
+--- a/app/src/main/java/com/app/videoeditor/Export.kt
++++ b/app/src/main/java/com/app/videoeditor/Export.kt
+@@ -135,31 +135,48 @@
+     return m
+ }
+ 
+-/** Keyframe animation. Export animates over time; preview shows the values at the playhead. */
+-private fun kfEffects(c: Clip, previewFrac: Float, forExport: Boolean): List<Effect> {
++/**
++ * Keyframe animation.
++ * - Export (`forExport = true`): animates over `c.outputMs` from `t = 0` via Media3 Transformer timestamps.
++ * - Live preview (`!forExport && liveAnimate && previewFrac < 0f`): animates over `c.trimmedMs` starting
++ *   from [liveStartFrac] so resuming playback mid-clip never visually jumps back to t=0.
++ * - Paused scrub preview (`previewFrac >= 0f`): freezes exact evaluated keyframe transform at [previewFrac].
++ */
++private fun kfEffects(
++    c: Clip,
++    previewFrac: Float,
++    forExport: Boolean,
++    liveAnimate: Boolean = false,
++    liveStartFrac: Float = 0f
++): List<Effect> {
+     if (c.keyframes.isEmpty()) return emptyList()
+     val kfs = c.keyframes.sortedBy { it.t }
+     val out = mutableListOf<Effect>()
+-    if (forExport) {
+-        val total = (c.outputMs * 1000L).coerceAtLeast(1L)
++    if (forExport || (liveAnimate && previewFrac < 0f)) {
++        val totalUs = if (forExport) {
++            (c.outputMs * 1000L).coerceAtLeast(1L)
++        } else {
++            (c.trimmedMs * 1000L).coerceAtLeast(1L)
++        }
++        val startOffsetUs = if (forExport) 0L else (liveStartFrac.coerceIn(0f, 1f) * totalUs).toLong()
+         val tb = TimeBase()
+         out += object : MatrixTransformation {
+             override fun getMatrix(presentationTimeUs: Long): Matrix {
+-                val f = (tb.rel(presentationTimeUs).toFloat() / total).coerceIn(0f, 1f)
+-                return kfMatrix(c, interpKeyframes(kfs, f))
++                val f = ((startOffsetUs + tb.rel(presentationTimeUs)).toFloat() / totalUs).coerceIn(0f, 1f)
++                return kfMatrix(c, KeyframeGraphEngine.evaluate(kfs, f))
+             }
+         }
+         if (kfs.any { it.opacity != 1f }) {
+             val tb2 = TimeBase()
+             out += object : RgbMatrix {
+                 override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
+-                    val f = (tb2.rel(presentationTimeUs).toFloat() / total).coerceIn(0f, 1f)
+-                    return diagMatrix(interpKeyframes(kfs, f).opacity)
++                    val f = ((startOffsetUs + tb2.rel(presentationTimeUs)).toFloat() / totalUs).coerceIn(0f, 1f)
++                    return diagMatrix(KeyframeGraphEngine.evaluate(kfs, f).opacity)
+                 }
+             }
+         }
+     } else if (previewFrac >= 0f) {
+-        val k = interpKeyframes(kfs, previewFrac)
++        val k = KeyframeGraphEngine.evaluate(kfs, previewFrac)
+         out += object : MatrixTransformation {
+             override fun getMatrix(presentationTimeUs: Long): Matrix = kfMatrix(c, k)
+         }
+@@ -829,7 +846,8 @@
+     bypassGrading: Boolean = false,
+     canvasBackground: CanvasBackground = CanvasBackground(),
+     fillFrame: Boolean = false,
+-    liveAnimatePreview: Boolean = false
++    liveAnimatePreview: Boolean = false,
++    liveStartFrac: Float = 0f
+ ): List<Effect> {
+     val l = mutableListOf<Effect>()
+     if (forExport && c.speed != 1f && !c.isImage) l += SpeedChangeEffect(c.speed)
+@@ -846,7 +864,7 @@
+             .build()
+     }
+     if (forExport || liveAnimatePreview) animEffect(c)?.let { l += it }
+-    l += kfEffects(c, kfFrac, forExport || (liveAnimatePreview && kfFrac < 0f))
++    l += kfEffects(c, kfFrac, forExport, liveAnimate = liveAnimatePreview, liveStartFrac = liveStartFrac)
+ 
+     if (!bypassGrading) {
+         if (c.brightness != 0f) l += Brightness(c.brightness)
+@@ -1019,32 +1037,23 @@
+  * keyframe interpolation, and visibility windows.
+  */
+ fun evaluatePipOverlaySettings(pip: PipClip, presentationTimeUs: Long): OverlaySettings {
+-    if (!pip.visible) {
+-        return OverlaySettings.Builder().setAlphaScale(0f).setScale(0.001f, 0.001f).build()
+-    }
+-    val startUs = pip.offsetMs * 1000L
+-    val durUs = (pip.outputMs * 1000L).coerceAtLeast(1L)
+-    val endUs = startUs + durUs
+-    if (presentationTimeUs < startUs || presentationTimeUs > endUs) {
++    val eval = KeyframeGraphEngine.evaluatePipTransform(
++        pip = pip,
++        timelineMs = presentationTimeUs / 1000L,
++        allowSelectedPreviewWhenOutsideWindow = false
++    )
++    if (!eval.visible) {
+         return OverlaySettings.Builder()
+             .setAlphaScale(0f)
+             .setScale(0.001f, 0.001f)
+             .build()
+     }
+-    val frac = ((presentationTimeUs - startUs).toFloat() / durUs).coerceIn(0f, 1f)
+-    val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
+-    val x = (pip.x + (kf?.x ?: 0f)).coerceIn(-1.2f, 1.2f)
+-    val y = (pip.y + (kf?.y ?: 0f)).coerceIn(-1.2f, 1.2f)
+-    val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.05f, 2f)
+-    val rot = pip.rotation + (kf?.rotation ?: 0f)
+-    val alpha = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
+-
+     return OverlaySettings.Builder()
+         .setOverlayFrameAnchor(0f, 0f)
+-        .setBackgroundFrameAnchor(x, y)
+-        .setScale(scale, scale)
+-        .setRotationDegrees(rot)
+-        .setAlphaScale(alpha)
++        .setBackgroundFrameAnchor(eval.x, eval.y)
++        .setScale(eval.scale, eval.scale)
++        .setRotationDegrees(eval.rotation)
++        .setAlphaScale(eval.opacity)
+         .build()
+ }
+ 
+diff --git a/app/src/main/java/com/app/videoeditor/PlaybackSyncEngine.kt b/app/src/main/java/com/app/videoeditor/PlaybackSyncEngine.kt
+--- a/app/src/main/java/com/app/videoeditor/PlaybackSyncEngine.kt
++++ b/app/src/main/java/com/app/videoeditor/PlaybackSyncEngine.kt
+@@ -209,9 +209,9 @@
+             Anim.None -> {}
+         }
+ 
+-        // Keyframe interpolation parity with Export.kt::kfEffects
++        // Keyframe interpolation parity with Export.kt::kfEffects via shared KeyframeGraphEngine
+         if (clip.keyframes.isNotEmpty()) {
+-            val kf = interpKeyframes(clip.keyframes, frac)
++            val kf = KeyframeGraphEngine.evaluate(clip.keyframes, frac)
+             sx *= kf.scale
+             sy *= kf.scale
+             rot -= kf.rotation // OpenGL CCW -> Android View CW
+diff --git a/app/src/main/java/com/app/videoeditor/EditorViewModel.kt b/app/src/main/java/com/app/videoeditor/EditorViewModel.kt
+--- a/app/src/main/java/com/app/videoeditor/EditorViewModel.kt
++++ b/app/src/main/java/com/app/videoeditor/EditorViewModel.kt
+@@ -1427,27 +1427,67 @@
+     }
+ 
+     fun addPipKeyframe(id: Long, frac: Float) {
+-        val p = pipClips.firstOrNull { it.id == id } ?: return
+-        val t = frac.coerceIn(0f, 1f)
+-        val base = interpKeyframes(p.keyframes, t).copy(t = t)
+-        updatePip(id) { pc ->
+-            pc.copy(keyframes = (pc.keyframes.filter { abs(it.t - t) > 0.01f } + base).sortedBy { it.t })
+-        }
++        upsertPipKeyframe(id, frac)
++    }
++
++    fun upsertPipKeyframe(id: Long, frac: Float): Int {
++        val p = pipClips.firstOrNull { it.id == id } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(p.keyframes, frac)
++        updatePip(id) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun updatePipKeyframe(id: Long, index: Int, f: (Keyframe) -> Keyframe) {
+-        updatePip(id) { pc ->
+-            val l = pc.keyframes.toMutableList()
+-            if (index in l.indices) l[index] = f(l[index])
+-            pc.copy(keyframes = l.sortedBy { it.t })
+-        }
++        updatePipKeyframeTracked(id, index, f)
++    }
++
++    fun updatePipKeyframeTracked(id: Long, index: Int, f: (Keyframe) -> Keyframe): Int {
++        val p = pipClips.firstOrNull { it.id == id } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(p.keyframes, index, f)
++        updatePip(id) { it.copy(keyframes = nextList) }
++        return nextIdx
++    }
++
++    fun duplicatePipKeyframe(id: Long, index: Int): Int {
++        val p = pipClips.firstOrNull { it.id == id } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(p.keyframes, index)
++        updatePip(id) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun deletePipKeyframe(id: Long, index: Int) {
++        deletePipKeyframeTracked(id, index)
++    }
++
++    fun deletePipKeyframeTracked(id: Long, index: Int): Int {
++        val p = pipClips.firstOrNull { it.id == id } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(p.keyframes, index)
+         record(true)
+-        pipClips = pipClips.map { pc ->
+-            if (pc.id == id) pc.copy(keyframes = pc.keyframes.filterIndexed { i, _ -> i != index }) else pc
+-        }
++        pipClips = pipClips.map { pc -> if (pc.id == id) pc.copy(keyframes = nextList) else pc }
++        return nextIdx
++    }
++
++    fun reversePipKeyframes(id: Long) {
++        val p = pipClips.firstOrNull { it.id == id } ?: return
++        if (p.keyframes.size < 2) return
++        updatePip(id) { it.copy(keyframes = KeyframeGraphEngine.reverseList(it.keyframes)) }
++        toast("Reversed PiP keyframes")
++    }
++
++    fun clearPipKeyframes(id: Long) {
++        updatePip(id) { it.copy(keyframes = emptyList()) }
++    }
++
++    fun copyPipKeyframes(id: Long) {
++        val p = pipClips.firstOrNull { it.id == id } ?: return
++        copiedKeyframes = p.keyframes
++        toast("Copied ${p.keyframes.size} keyframe(s)")
++    }
++
++    fun pastePipKeyframes(id: Long) {
++        if (copiedKeyframes.isEmpty()) return
++        updatePip(id) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
++        toast("Pasted ${copiedKeyframes.size} keyframe(s)")
+     }
+ 
+     fun splitPipAtPlayhead() {
+@@ -2023,25 +2063,37 @@
+ 
+     // ---------- keyframes, transitions, speed ramps ----------
+     fun addKeyframe(frac: Float) {
+-        val c = selected ?: return
+-        val t = if (c.isImage) minOf(1f, (c.keyframes.maxOfOrNull { it.t }?.plus(0.25f)) ?: 0f) else frac.coerceIn(0f, 1f)
+-        val base = interpKeyframes(c.keyframes.sortedBy { it.t }, t).copy(t = t)
+-        update(c.id) { cl -> cl.copy(keyframes = (cl.keyframes.filter { abs(it.t - t) > 0.01f } + base).sortedBy { it.t }) }
++        upsertClipKeyframe(frac)
++    }
++
++    fun upsertClipKeyframe(frac: Float): Int {
++        val c = selected ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(c.keyframes, frac)
++        update(c.id) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun updateKeyframe(index: Int, f: (Keyframe) -> Keyframe) {
+-        val c = selected ?: return
+-        update(c.id) { cl ->
+-            val l = cl.keyframes.toMutableList()
+-            if (index in l.indices) l[index] = f(l[index])
+-            cl.copy(keyframes = l.sortedBy { it.t })
+-        }
++        updateClipKeyframeTracked(index, f)
++    }
++
++    fun updateClipKeyframeTracked(index: Int, f: (Keyframe) -> Keyframe): Int {
++        val c = selected ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(c.keyframes, index, f)
++        update(c.id) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun deleteKeyframe(index: Int) {
+-        val c = selected ?: return
++        deleteClipKeyframeTracked(index)
++    }
++
++    fun deleteClipKeyframeTracked(index: Int): Int {
++        val c = selected ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(c.keyframes, index)
+         record(true)
+-        clips = clips.map { cl -> if (cl.id == c.id) cl.copy(keyframes = cl.keyframes.filterIndexed { i, _ -> i != index }) else cl }
++        clips = clips.map { cl -> if (cl.id == c.id) cl.copy(keyframes = nextList) else cl }
++        return nextIdx
+     }
+ 
+     fun clearKeyframes() {
+@@ -2050,19 +2102,21 @@
+     }
+ 
+     fun duplicateKeyframe(index: Int) {
+-        val c = selected ?: return
+-        val k = c.keyframes.getOrNull(index) ?: return
+-        val newT = (k.t + 0.1f).coerceIn(0f, 1f)
+-        update(c.id) { cl ->
+-            cl.copy(keyframes = (cl.keyframes + k.copy(t = newT)).sortedBy { it.t })
+-        }
++        duplicateClipKeyframeTracked(index)
++    }
++
++    fun duplicateClipKeyframeTracked(index: Int): Int {
++        val c = selected ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(c.keyframes, index)
++        update(c.id) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun reverseKeyframes() {
+         val c = selected ?: return
+         if (c.keyframes.size < 2) return
+         update(c.id) { cl ->
+-            cl.copy(keyframes = cl.keyframes.map { it.copy(t = (1f - it.t).coerceIn(0f, 1f)) }.sortedBy { it.t })
++            cl.copy(keyframes = KeyframeGraphEngine.reverseList(cl.keyframes))
+         }
+         toast("Reversed keyframes")
+     }
+@@ -2076,21 +2130,55 @@
+     fun pasteClipKeyframes() {
+         val c = selected ?: return
+         if (copiedKeyframes.isEmpty()) return
+-        update(c.id) { it.copy(keyframes = copiedKeyframes) }
++        update(c.id) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
+         toast("Pasted ${copiedKeyframes.size} keyframe(s)")
+     }
+ 
+     fun applyKfPreset(kind: Int) {
+         val c = selected ?: return
+         val kfs = when (kind) {
+-            0 -> listOf(Keyframe(0f, scale = 0.3f, opacity = 0f), Keyframe(0.18f, scale = 1.12f), Keyframe(0.3f))
+-            1 -> listOf(Keyframe(0f, x = -1.3f), Keyframe(0.2f))
+-            2 -> listOf(Keyframe(0f, scale = 0.2f, rotation = -90f, opacity = 0f), Keyframe(0.25f))
+-            else -> listOf(Keyframe(0f), Keyframe(1f, scale = 1.3f))
++            0 -> listOf(Keyframe(0f, scale = 0.3f, opacity = 0f, ease = Ease.EaseOut), Keyframe(0.18f, scale = 1.12f, ease = Ease.Smooth), Keyframe(0.3f))
++            1 -> listOf(Keyframe(0f, x = -1.3f, ease = Ease.EaseOut), Keyframe(0.2f))
++            2 -> listOf(Keyframe(0f, scale = 0.2f, rotation = -90f, opacity = 0f, ease = Ease.EaseOut), Keyframe(0.25f))
++            else -> listOf(Keyframe(0f, ease = Ease.Linear), Keyframe(1f, scale = 1.3f))
+         }
+         update(c.id) { it.copy(keyframes = kfs) }
+     }
+ 
++    /** Seeks playhead precisely to normalized fraction [frac] of a clip (works for both video and photo clips). */
++    fun seekToClipFrac(clip: Clip, frac: Float) {
++        val dur = if (clip.isImage) clip.outputMs else clip.trimmedMs
++        val targetMs = KeyframeGraphEngine.fracToTimestampMs(frac, dur)
++        scrubTo(clip, targetMs)
++    }
++
++    /** Seeks project playhead precisely to normalized fraction [frac] of a PiP track's active window. */
++    fun seekToPipFrac(pip: PipClip, frac: Float) {
++        val timelineMs = pip.offsetMs + KeyframeGraphEngine.fracToTimestampMs(frac, pip.outputMs)
++        val resolved = PlaybackSyncEngine.resolveTimelineCursor(clips, timelineMs)
++        if (resolved != null) {
++            val targetClip = resolved.clip
++            val localMs = if (targetClip.isImage) {
++                resolved.localOutputMs
++            } else {
++                (resolved.localOutputMs * targetClip.speed).toLong().coerceIn(0L, targetClip.trimmedMs)
++            }
++            scrubTo(targetClip, localMs)
++        } else {
++            playbackClock.update(playbackClock.positionMs, timelineMs, playing = false)
++            syncPipPlayback(timelineMs, mainIsPlaying = false)
++            syncAudioPreview(timelineMs, mainIsPlaying = false)
++        }
++    }
++
++    /** Seeks playhead precisely to normalized fraction [frac] within a caption layer's active window. */
++    fun seekToCaptionFrac(clip: Clip, layer: TextLayer, frac: Float) {
++        val start = layer.startFrac.coerceIn(0f, 1f)
++        val end = layer.endFrac.coerceIn(start + 0.001f, 1f)
++        val clipFrac = (start + (end - start) * frac.coerceIn(0f, 1f)).coerceIn(0f, 1f)
++        seekToClipFrac(clip, clipFrac)
++    }
++
+     fun setTransition(type: TransitionType, ms: Long) {
+         val c = selected ?: return
+         val i = clips.indexOfFirst { it.id == c.id }
+@@ -2189,27 +2277,72 @@
+     }
+ 
+     fun addTextKeyframe(layerId: Long, frac: Float) {
+-        val c = selected ?: return
+-        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
+-        val t = frac.coerceIn(0f, 1f)
+-        val base = interpKeyframes(layer.keyframes, t).copy(t = t)
+-        updateLayer(layerId) { l ->
+-            l.copy(keyframes = (l.keyframes.filter { abs(it.t - t) > 0.02f } + base).sortedBy { it.t })
+-        }
++        upsertTextKeyframe(layerId, frac)
++    }
++
++    fun upsertTextKeyframe(layerId: Long, frac: Float): Int {
++        val c = selected ?: return 0
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(layer.keyframes, frac)
++        updateLayer(layerId) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun updateTextKeyframe(layerId: Long, index: Int, f: (Keyframe) -> Keyframe) {
+-        updateLayer(layerId) { l ->
+-            val list = l.keyframes.toMutableList()
+-            if (index in list.indices) list[index] = f(list[index])
+-            l.copy(keyframes = list.sortedBy { it.t })
+-        }
++        updateTextKeyframeTracked(layerId, index, f)
++    }
++
++    fun updateTextKeyframeTracked(layerId: Long, index: Int, f: (Keyframe) -> Keyframe): Int {
++        val c = selected ?: return 0
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(layer.keyframes, index, f)
++        updateLayer(layerId) { it.copy(keyframes = nextList) }
++        return nextIdx
++    }
++
++    fun duplicateTextKeyframe(layerId: Long, index: Int): Int {
++        val c = selected ?: return 0
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(layer.keyframes, index)
++        updateLayer(layerId) { it.copy(keyframes = nextList) }
++        return nextIdx
+     }
+ 
+     fun deleteTextKeyframe(layerId: Long, index: Int) {
+-        updateLayer(layerId) { l ->
+-            l.copy(keyframes = l.keyframes.filterIndexed { i, _ -> i != index })
+-        }
++        deleteTextKeyframeTracked(layerId, index)
++    }
++
++    fun deleteTextKeyframeTracked(layerId: Long, index: Int): Int {
++        val c = selected ?: return 0
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
++        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(layer.keyframes, index)
++        updateLayer(layerId) { it.copy(keyframes = nextList) }
++        return nextIdx
++    }
++
++    fun reverseTextKeyframes(layerId: Long) {
++        val c = selected ?: return
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
++        if (layer.keyframes.size < 2) return
++        updateLayer(layerId) { it.copy(keyframes = KeyframeGraphEngine.reverseList(it.keyframes)) }
++        toast("Reversed text keyframes")
++    }
++
++    fun clearTextKeyframes(layerId: Long) {
++        updateLayer(layerId) { it.copy(keyframes = emptyList()) }
++    }
++
++    fun copyTextKeyframes(layerId: Long) {
++        val c = selected ?: return
++        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
++        copiedKeyframes = layer.keyframes
++        toast("Copied ${layer.keyframes.size} keyframe(s)")
++    }
++
++    fun pasteTextKeyframes(layerId: Long) {
++        if (copiedKeyframes.isEmpty()) return
++        updateLayer(layerId) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
++        toast("Pasted ${copiedKeyframes.size} keyframe(s)")
+     }
+ 
+     fun deleteLayer(layerId: Long) {
+@@ -2247,7 +2380,12 @@
+         }
+     }
+ 
+-    private fun applyClipSettings(c: Clip, kfFrac: Float = -1f, liveAnimate: Boolean = isPlaybackActive) {
++    private fun applyClipSettings(
++        c: Clip,
++        kfFrac: Float = -1f,
++        liveAnimate: Boolean = isPlaybackActive,
++        liveStartFrac: Float = 0f
++    ) {
+         player.setPlaybackParameters(PlaybackParameters(c.speed))
+         player.volume = if (c.muted) 0f else c.volume.coerceAtMost(1f)
+         player.setVideoEffects(
+@@ -2261,7 +2399,8 @@
+                 bypassGrading = bypassGrading,
+                 canvasBackground = canvasBackground,
+                 fillFrame = fill,
+-                liveAnimatePreview = liveAnimate
++                liveAnimatePreview = liveAnimate,
++                liveStartFrac = liveStartFrac
+             )
+         )
+     }
+@@ -2284,7 +2423,11 @@
+             player.setMediaItem(clipItem(c))
+             player.prepare()
+         }
+-        applyClipSettings(c, kfFrac, liveAnimate)
++        val startFrac = if (liveAnimate && kfFrac < 0f) {
++            val basePos = if (pendingSeek >= 0L) pendingSeek else player.currentPosition.coerceAtLeast(0L)
++            (basePos.toFloat() / c.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
++        } else 0f
++        applyClipSettings(c, kfFrac, liveAnimate, liveStartFrac = startFrac)
+         if (pendingSeek >= 0) { player.seekTo(pendingSeek); pendingSeek = -1L }
+     }
+ 
+@@ -2373,7 +2516,13 @@
+             val localSrcMs = (clampedOut * c.speed).toLong().coerceIn(0L, c.trimmedMs.coerceAtLeast(1L))
+             player.setMediaItem(clipItem(c), localSrcMs)
+             player.prepare()
+-            applyClipSettings(c, kfFrac = -1f, liveAnimate = autoPlay)
++            val startFrac = (localSrcMs.toFloat() / c.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
++            applyClipSettings(
++                c,
++                kfFrac = if (autoPlay) -1f else startFrac,
++                liveAnimate = autoPlay,
++                liveStartFrac = startFrac
++            )
+             if (autoPlay) player.play() else player.pause()
+             playbackClock.update(localSrcMs, timelineMs, playing = autoPlay)
+             syncPipPlayback(timelineMs, mainIsPlaying = autoPlay)
+@@ -2484,7 +2633,8 @@
+                 if (player.playbackState == Player.STATE_ENDED) {
+                     startPlaylistClipAt(0, 0L, autoPlay = true)
+                 } else {
+-                    applyClipSettings(cur, kfFrac = -1f, liveAnimate = true)
++                    val curFrac = (player.currentPosition.coerceAtLeast(0L).toFloat() / cur.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
++                    applyClipSettings(cur, kfFrac = -1f, liveAnimate = true, liveStartFrac = curFrac)
+                     player.play()
+                     val posNow = currentProjectCursorMs()
+                     playbackClock.update(player.currentPosition.coerceAtLeast(0L), posNow, playing = true)
+@@ -2502,7 +2652,8 @@
+             startPhotoPlaybackTicker(sel, before, inPlayAll = false)
+         } else {
+             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+-            applyClipSettings(sel, kfFrac = -1f, liveAnimate = true)
++            val curFrac = (player.currentPosition.coerceAtLeast(0L).toFloat() / sel.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
++            applyClipSettings(sel, kfFrac = -1f, liveAnimate = true, liveStartFrac = curFrac)
+             player.play()
+             val cur = currentProjectCursorMs()
+             playbackClock.update(player.currentPosition.coerceAtLeast(0L), cur, playing = true)
+diff --git a/app/src/main/java/com/app/videoeditor/EditorScreen.kt b/app/src/main/java/com/app/videoeditor/EditorScreen.kt
+--- a/app/src/main/java/com/app/videoeditor/EditorScreen.kt
++++ b/app/src/main/java/com/app/videoeditor/EditorScreen.kt
+@@ -117,6 +117,7 @@
+     var multiSelectMode by remember { mutableStateOf(false) }
+     var pendingRelink by remember { mutableStateOf<MissingMediaRef?>(null) }
+     var kfSel by remember { mutableIntStateOf(0) }
++    var kfTarget by remember { mutableStateOf(KeyframeTargetKind.Clip) }
+     val clip = vm.selected
+     val view = LocalView.current
+ 
+@@ -175,7 +176,7 @@
+     }
+     LaunchedEffect(clip?.id, clip?.keyframes, isPlaying) {
+         if (clip != null && clip.keyframes.isNotEmpty() && !isPlaying && !clip.isImage) {
+-            snapshotFlow { vm.playbackClock.positionMs / 80L }.collect {
++            snapshotFlow { vm.playbackClock.positionMs / 33L }.collect {
+                 val posMs = vm.playbackClock.positionMs
+                 val frac = (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+                 vm.applyPreview(clip, frac, liveAnimate = false)
+@@ -443,7 +444,11 @@
+                         ) {
+                             ActiveToolPanel(
+                                 vm = vm, tool = tool!!, clip = clip, kfSel = kfSel,
+-                                onKfSel = { kfSel = it }, onPickPip = { addPipMedia() },
++                                onKfSel = { kfSel = it },
++                                kfTarget = kfTarget,
++                                onKfTarget = { kfTarget = it },
++                                onOpenKeyframeGraph = { target -> kfTarget = target; kfSel = 0; tool = Tool.Keyframes },
++                                onPickPip = { addPipMedia() },
+                                 onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
+                                 onRecordVoice = { recordVoice() },
+                                 onImportLut = { pickLut.launch(arrayOf("*/*")) },
+@@ -559,6 +564,9 @@
+                             clip = clip,
+                             kfSel = kfSel,
+                             onKfSel = { kfSel = it },
++                            kfTarget = kfTarget,
++                            onKfTarget = { kfTarget = it },
++                            onOpenKeyframeGraph = { target -> kfTarget = target; kfSel = 0; tool = Tool.Keyframes },
+                             onPickPip = { addPipMedia() },
+                             onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
+                             onRecordVoice = { recordVoice() },
+@@ -683,6 +691,9 @@
+     clip: Clip?,
+     kfSel: Int,
+     onKfSel: (Int) -> Unit,
++    kfTarget: KeyframeTargetKind = KeyframeTargetKind.Clip,
++    onKfTarget: (KeyframeTargetKind) -> Unit = {},
++    onOpenKeyframeGraph: (KeyframeTargetKind) -> Unit = {},
+     onPickPip: () -> Unit,
+     onPickAudio: () -> Unit,
+     onRecordVoice: () -> Unit,
+@@ -694,7 +705,7 @@
+ ) {
+     val colors = LocalStudioColors.current
+     when (tool) {
+-        Tool.Pip -> PipStudioPanel(vm, onPickPip)
++        Tool.Pip -> PipStudioPanel(vm, onPickPip, onOpenKeyframeGraph = { onOpenKeyframeGraph(KeyframeTargetKind.Pip) })
+         Tool.Audio -> AudioStudioPanel(vm, onPickAudio, onRecordVoice)
+         Tool.Canvas -> CanvasBackgroundAndExportPanel(vm)
+         Tool.SmartAi -> SmartAiPanel(vm, clip)
+@@ -703,7 +714,15 @@
+             val id = c.id
+             when (tool) {
+                 Tool.Effects -> EffectsPanel(vm, c, onImportLut)
+-                Tool.Text -> TextAndCaptionsPanel(vm, c, onDictateCaption, onImportSrt, onExportSrt, onImportFont)
++                Tool.Text -> TextAndCaptionsPanel(
++                    vm = vm,
++                    c = c,
++                    onDictateCaption = onDictateCaption,
++                    onImportSrt = onImportSrt,
++                    onExportSrt = onExportSrt,
++                    onImportFont = onImportFont,
++                    onOpenKeyframeGraph = { onOpenKeyframeGraph(KeyframeTargetKind.Caption) }
++                )
+                 Tool.Speed -> {
+                     Slide("Playback speed", c.speed, 0.25f..4f, String.format(Locale.US, "%.2fx", c.speed), defaultValue = 1f) { v ->
+                         vm.update(id) { it.copy(speed = (v * 20).toInt() / 20f) }
+@@ -790,7 +809,14 @@
+                     }
+                 }
+                 Tool.Transition -> TransitionPanel(vm, c)
+-                Tool.Keyframes -> KeyframePanel(vm, c, kfSel, onKfSel)
++                Tool.Keyframes -> KeyframeGraphEditor(
++                    vm = vm,
++                    clip = c,
++                    selIndex = kfSel,
++                    onSelIndex = onKfSel,
++                    targetKind = kfTarget,
++                    onTargetKindChange = onKfTarget
++                )
+                 else -> {}
+             }
+         }
+@@ -818,58 +844,6 @@
+     }
+ }
+ 
+-@Composable
+-private fun KeyframePanel(vm: EditorViewModel, c: Clip, sel: Int, onSel: (Int) -> Unit) {
+-    val pos = vm.playbackClock.positionMs
+-    val frac = if (c.isImage) 0f else (pos.toFloat() / c.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+-    val secs = c.outputMs / 1000f
+-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+-        Button(onClick = { vm.addKeyframe(frac); onSel(c.keyframes.size) }) { Text("+ Keyframe") }
+-        AssistChip(onClick = { vm.copyClipKeyframes() }, enabled = c.keyframes.isNotEmpty(), label = { Text("Copy KFs") })
+-        AssistChip(onClick = { vm.pasteClipKeyframes(); onSel(0) }, enabled = vm.copiedKeyframes.isNotEmpty(), label = { Text("Paste KFs") })
+-        AssistChip(onClick = { vm.reverseKeyframes(); onSel(0) }, enabled = c.keyframes.size >= 2, label = { Text("Reverse") })
+-        OutlinedButton(onClick = { vm.clearKeyframes(); onSel(0) }, enabled = c.keyframes.isNotEmpty()) { Text("Clear") }
+-    }
+-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+-        listOf("Pop in", "Slide in", "Spin in", "Slow zoom").forEachIndexed { i, n ->
+-            AssistChip(onClick = { vm.applyKfPreset(i); onSel(0) }, label = { Text(n) })
+-        }
+-    }
+-    if (c.keyframes.isEmpty()) return
+-    val idx = sel.coerceIn(0, c.keyframes.lastIndex)
+-    val k = c.keyframes[idx]
+-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+-        c.keyframes.forEachIndexed { i, kf ->
+-            FilterChip(
+-                selected = i == idx,
+-                onClick = { onSel(i); if (!c.isImage) vm.scrubTo(c, (kf.t * c.trimmedMs).toLong()) },
+-                label = { Text(String.format(Locale.US, "%.1fs", kf.t * secs)) }
+-            )
+-        }
+-    }
+-    Slide("Time", k.t, 0f..1f, String.format(Locale.US, "%.1fs", k.t * secs), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(t = v) } }
+-    Slide("Position X", k.x, -1.5f..1.5f, f2(k.x), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(x = v) } }
+-    Slide("Position Y", k.y, -1.5f..1.5f, f2(k.y), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(y = v) } }
+-    Slide("Scale", k.scale, 0.1f..3f, String.format(Locale.US, "%.2fx", k.scale), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(scale = v) } }
+-    Slide("Rotation", k.rotation, -180f..180f, "${k.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(rotation = v) } }
+-    Slide("Opacity", k.opacity, 0f..1f, "${(k.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(opacity = v) } }
+-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+-        Ease.values().forEach { e ->
+-            FilterChip(selected = k.ease == e, onClick = { vm.updateKeyframe(idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+-        }
+-        AssistChip(onClick = { vm.duplicateKeyframe(idx) }, label = { Text("Duplicate") })
+-        OutlinedButton(onClick = { vm.deleteKeyframe(idx); onSel(0) }) { Text("Delete") }
+-    }
+-    if (k.ease == Ease.Bezier) {
+-        Spacer(Modifier.height(6.dp))
+-        BezierCurvePreview(k.cx1, k.cy1, k.cx2, k.cy2)
+-        Slide("Curve P1 X", k.cx1, 0f..1f, f2(k.cx1), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx1 = v) } }
+-        Slide("Curve P1 Y", k.cy1, -0.5f..1.5f, f2(k.cy1), defaultValue = 0.1f) { v -> vm.updateKeyframe(idx) { it.copy(cy1 = v) } }
+-        Slide("Curve P2 X", k.cx2, 0f..1f, f2(k.cx2), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx2 = v) } }
+-        Slide("Curve P2 Y", k.cy2, -0.5f..1.5f, f2(k.cy2), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(cy2 = v) } }
+-    }
+-}
+-
+ @Composable
+ private fun ExportStatusDialog(vm: EditorViewModel) {
+     val colors = LocalStudioColors.current
+diff --git a/app/src/main/java/com/app/videoeditor/ui/PreviewCanvas.kt b/app/src/main/java/com/app/videoeditor/ui/PreviewCanvas.kt
+--- a/app/src/main/java/com/app/videoeditor/ui/PreviewCanvas.kt
++++ b/app/src/main/java/com/app/videoeditor/ui/PreviewCanvas.kt
+@@ -72,6 +72,7 @@
+ import com.app.videoeditor.Clip
+ import com.app.videoeditor.EditorViewModel
+ import com.app.videoeditor.Filter
++import com.app.videoeditor.KeyframeGraphEngine
+ import com.app.videoeditor.PhotoParityRenderer
+ import com.app.videoeditor.PipClip
+ import com.app.videoeditor.PlaybackSyncEngine
+@@ -79,7 +80,6 @@
+ import com.app.videoeditor.TransitionType
+ import com.app.videoeditor.evaluateCaptionState
+ import com.app.videoeditor.fmt
+-import com.app.videoeditor.interpKeyframes
+ import com.app.videoeditor.renderStyledPipBitmap
+ import com.app.videoeditor.ui.theme.LocalStudioColors
+ import kotlinx.coroutines.Dispatchers
+@@ -530,13 +530,16 @@
+ ) {
+     val colors = LocalStudioColors.current
+     val density = LocalDensity.current
+-    val frac = if (pip.outputMs > 0L) ((timelineMs - pip.offsetMs).toFloat() / pip.outputMs).coerceIn(0f, 1f) else 0f
+-    val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
+-    val normX = (pip.x + (kf?.x ?: 0f)).coerceIn(-1f, 1f)
+-    val normY = (pip.y + (kf?.y ?: 0f)).coerceIn(-1f, 1f)
+-    val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.12f, 1.4f)
+-    val rot = pip.rotation + (kf?.rotation ?: 0f)
+-    val opacity = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
++    val eval = KeyframeGraphEngine.evaluatePipTransform(
++        pip = pip,
++        timelineMs = timelineMs,
++        allowSelectedPreviewWhenOutsideWindow = isSelected
++    )
++    val normX = eval.x
++    val normY = eval.y
++    val scale = eval.scale
++    val rot = eval.rotation
++    val opacity = eval.opacity
+ 
+     val pipAspect = (pip.width.toFloat() / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 2.5f)
+     val pipWPx = canvasWPx * scale
+diff --git a/app/src/main/java/com/app/videoeditor/ui/ToolPanels.kt b/app/src/main/java/com/app/videoeditor/ui/ToolPanels.kt
+--- a/app/src/main/java/com/app/videoeditor/ui/ToolPanels.kt
++++ b/app/src/main/java/com/app/videoeditor/ui/ToolPanels.kt
+@@ -113,7 +113,11 @@
+ // PiP Studio Panel (Multi-track PiP preview + export compositing)
+ // =====================================================================
+ @Composable
+-fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
++fun PipStudioPanel(
++    vm: EditorViewModel,
++    onPickPip: () -> Unit,
++    onOpenKeyframeGraph: () -> Unit = {}
++) {
+     var kfSel by remember { mutableIntStateOf(0) }
+     var pipTab by remember { mutableIntStateOf(0) }
+ 
+@@ -271,13 +275,17 @@
+             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                 Button(onClick = {
+                     val nextT = if (pip.keyframes.isEmpty()) 0f else minOf(1f, pip.keyframes.maxOf { it.t } + 0.33f)
+-                    vm.addPipKeyframe(pid, nextT)
+-                    kfSel = pip.keyframes.size
++                    kfSel = vm.upsertPipKeyframe(pid, nextT)
+                 }) { Text("+ PiP Keyframe") }
++                AssistChip(
++                    onClick = onOpenKeyframeGraph,
++                    label = { Text("Graph Editor") },
++                    modifier = Modifier.testTag("pip_open_kf_graph")
++                )
+                 pip.keyframes.forEachIndexed { idx, kf ->
+                     FilterChip(
+                         selected = idx == kfSel.coerceIn(0, pip.keyframes.lastIndex),
+-                        onClick = { kfSel = idx },
++                        onClick = { kfSel = idx; vm.seekToPipFrac(pip, kf.t) },
+                         label = { Text("${(kf.t * 100).toInt()}%") }
+                     )
+                 }
+@@ -285,18 +293,18 @@
+             if (pip.keyframes.isNotEmpty()) {
+                 val idx = kfSel.coerceIn(0, pip.keyframes.lastIndex)
+                 val kf = pip.keyframes[idx]
+-                Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(t = v) } }
+-                Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(x = v) } }
+-                Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(y = v) } }
+-                Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(scale = v) } }
+-                Slide("KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(rotation = v) } }
+-                Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(opacity = v) } }
++                Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(t = v) } }
++                Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(x = v) } }
++                Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(y = v) } }
++                Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(scale = v) } }
++                Slide("KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(rotation = v) } }
++                Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(opacity = v) } }
+                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                     com.app.videoeditor.Ease.values().forEach { e ->
+-                        FilterChip(selected = kf.ease == e, onClick = { vm.updatePipKeyframe(pid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
++                        FilterChip(selected = kf.ease == e, onClick = { kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                     }
+                 }
+-                OutlinedButton(onClick = { vm.deletePipKeyframe(pid, idx); kfSel = 0 }) { Text("Delete PiP Keyframe") }
++                OutlinedButton(onClick = { kfSel = vm.deletePipKeyframeTracked(pid, idx) }) { Text("Delete PiP Keyframe") }
+             }
+         }
+     }
+@@ -402,7 +410,8 @@
+     onDictateCaption: () -> Unit,
+     onImportSrt: () -> Unit,
+     onExportSrt: () -> Unit,
+-    onImportFont: () -> Unit = {}
++    onImportFont: () -> Unit = {},
++    onOpenKeyframeGraph: () -> Unit = {}
+ ) {
+     val sel = c.layers.firstOrNull { it.id == vm.selectedLayerId }
+     var textKfSel by remember { mutableIntStateOf(0) }
+@@ -597,13 +606,17 @@
+             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                 AssistChip(onClick = {
+                     val nextT = if (sel.keyframes.isEmpty()) 0f else minOf(1f, sel.keyframes.maxOf { it.t } + 0.33f)
+-                    vm.addTextKeyframe(lid, nextT)
+-                    textKfSel = sel.keyframes.size
++                    textKfSel = vm.upsertTextKeyframe(lid, nextT)
+                 }, label = { Text("+ Text KF") })
++                AssistChip(
++                    onClick = onOpenKeyframeGraph,
++                    label = { Text("Graph Editor") },
++                    modifier = Modifier.testTag("text_open_kf_graph")
++                )
+                 sel.keyframes.forEachIndexed { idx, kf ->
+                     FilterChip(
+                         selected = idx == textKfSel.coerceIn(0, sel.keyframes.lastIndex),
+-                        onClick = { textKfSel = idx },
++                        onClick = { textKfSel = idx; vm.seekToCaptionFrac(c, sel, kf.t) },
+                         label = { Text("${(kf.t * 100).toInt()}%") }
+                     )
+                 }
+@@ -611,18 +624,18 @@
+             if (sel.keyframes.isNotEmpty()) {
+                 val idx = textKfSel.coerceIn(0, sel.keyframes.lastIndex)
+                 val kf = sel.keyframes[idx]
+-                Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(t = v) } }
+-                Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(x = v) } }
+-                Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(y = v) } }
+-                Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(scale = v) } }
+-                Slide("Text KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(rotation = v) } }
+-                Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(opacity = v) } }
++                Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(t = v) } }
++                Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(x = v) } }
++                Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(y = v) } }
++                Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(scale = v) } }
++                Slide("Text KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(rotation = v) } }
++                Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(opacity = v) } }
+                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                     com.app.videoeditor.Ease.values().forEach { e ->
+-                        FilterChip(selected = kf.ease == e, onClick = { vm.updateTextKeyframe(lid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
++                        FilterChip(selected = kf.ease == e, onClick = { textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                     }
+                 }
+-                OutlinedButton(onClick = { vm.deleteTextKeyframe(lid, idx); textKfSel = 0 }) { Text("Delete Text KF") }
++                OutlinedButton(onClick = { textKfSel = vm.deleteTextKeyframeTracked(lid, idx) }) { Text("Delete Text KF") }
+             }
+         }
+     }
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -3,4 +3,12 @@
+     <string name="export_notification_title">Video Editor</string>
+     <string name="export_in_progress">Exporting video…</string>
+     <string name="export_complete">Your video is saved in Movies/VideoEditor</string>
++    <string name="kf_graph_title">Keyframe Graph Editor</string>
++    <string name="kf_prev">Previous keyframe</string>
++    <string name="kf_next">Next keyframe</string>
++    <string name="kf_add">Add keyframe</string>
++    <string name="kf_duplicate">Duplicate keyframe</string>
++    <string name="kf_delete">Delete keyframe</string>
++    <string name="kf_timestamp_dialog_title">Edit Keyframe Timestamp</string>
++    <string name="kf_open_graph">Open Graph Editor</string>
+ </resources>
+diff --git a/app/src/test/java/com/app/videoeditor/VideoEditorSuiteTest.kt b/app/src/test/java/com/app/videoeditor/VideoEditorSuiteTest.kt
+--- a/app/src/test/java/com/app/videoeditor/VideoEditorSuiteTest.kt
++++ b/app/src/test/java/com/app/videoeditor/VideoEditorSuiteTest.kt
+@@ -1898,6 +1898,319 @@
+             vm.audioPreviewPlayer.release()
+         }
+     }
++
++    // =========================================================================
++    // PHASE 3A REGRESSION TESTS: Professional Keyframe Graph Editor
++    // =========================================================================
++
++    @Test
++    fun phase3a_keyframeInterpolation_linearEaseInEaseOutEaseInOutAndBezierAccuracy() {
++        val linearKfs = listOf(Keyframe(0f, x = 0f, scale = 1f, ease = Ease.Linear), Keyframe(1f, x = 1f, scale = 2f))
++        assertEquals(0.25f, KeyframeGraphEngine.evaluateProperty(linearKfs, KeyframeProperty.PosX, 0.25f), 0.0001f)
++        assertEquals(1.50f, KeyframeGraphEngine.evaluateProperty(linearKfs, KeyframeProperty.Scale, 0.50f), 0.0001f)
++
++        val easeInKfs = listOf(Keyframe(0f, x = 0f, ease = Ease.EaseIn), Keyframe(1f, x = 1f))
++        val easeIn25 = KeyframeGraphEngine.evaluateProperty(easeInKfs, KeyframeProperty.PosX, 0.25f)
++        assertEquals(0.0625f, easeIn25, 0.001f)
++        assertTrue("EaseIn at t=0.25 must lag behind linear", easeIn25 < 0.25f)
++
++        val easeOutKfs = listOf(Keyframe(0f, x = 0f, ease = Ease.EaseOut), Keyframe(1f, x = 1f))
++        val easeOut25 = KeyframeGraphEngine.evaluateProperty(easeOutKfs, KeyframeProperty.PosX, 0.25f)
++        assertEquals(0.4375f, easeOut25, 0.001f)
++        assertTrue("EaseOut at t=0.25 must lead ahead of linear", easeOut25 > 0.25f)
++
++        val smoothKfs = listOf(Keyframe(0f, rotation = 0f, ease = Ease.Smooth), Keyframe(1f, rotation = 100f))
++        assertEquals(0f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0f), 0.001f)
++        assertEquals(50f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.5f), 0.001f)
++        assertEquals(100f, KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 1f), 0.001f)
++        assertTrue("Ease In-Out at t=0.2 must be slower than linear", KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.2f) < 20f)
++        assertTrue("Ease In-Out at t=0.8 must be faster than linear", KeyframeGraphEngine.evaluateProperty(smoothKfs, KeyframeProperty.Rotation, 0.8f) > 80f)
++
++        // Cubic Bézier overshoot curve (cy1 = 1.35f) must overshoot past target before settling at 1.0
++        val overshoot = BEZIER_CURVE_PRESETS.first { it.id == "overshoot" }
++        val bezierKfs = listOf(
++            Keyframe(0f, scale = 1f, ease = Ease.Bezier, cx1 = overshoot.cx1, cy1 = overshoot.cy1, cx2 = overshoot.cx2, cy2 = overshoot.cy2),
++            Keyframe(1f, scale = 2f)
++        )
++        val sampled = KeyframeGraphEngine.sampleCurve(bezierKfs, KeyframeProperty.Scale, sampleCount = 64)
++        assertTrue("Sampled curve must include start and end points", sampled.first().first == 0f && sampled.last().first == 1f)
++        assertEquals(1f, sampled.first().second, 0.001f)
++        assertEquals(2f, sampled.last().second, 0.001f)
++        assertTrue("Overshoot Bézier curve must exceed target scale=2.0 mid-segment", sampled.any { it.second > 2.02f })
++    }
++
++    @Test
++    fun phase3a_keyframeGraphOperations_addMoveTimestampDuplicateDeleteReverseAndNavigation() {
++        var (list, sel) = KeyframeGraphEngine.upsertAt(emptyList(), 0.2f)
++        assertEquals(1, list.size)
++        assertEquals(0, sel)
++        val r2 = KeyframeGraphEngine.upsertAt(list, 0.8f)
++        list = r2.first; sel = r2.second
++        assertEquals(2, list.size)
++        assertEquals(1, sel)
++
++        // Drag keyframe #1 BEFORE keyframe #0 -> selection index must follow dragged node
++        val rEdit = KeyframeGraphEngine.updateAt(list, 1) { it.copy(scale = 2.4f, ease = Ease.EaseIn) }
++        list = rEdit.first
++        val rDragPast = KeyframeGraphEngine.updateAt(list, 1) { it.copy(t = 0.05f) }
++        list = rDragPast.first
++        assertEquals("Dragged node moving past neighbor must track to index 0", 0, rDragPast.second)
++        assertEquals(2.4f, list[0].scale, 0.001f)
++        assertEquals(0.05f, list[0].t, 0.001f)
++
++        // Exact millisecond timestamp move & parser/formatter round-trip
++        val durMs = 10_000L
++        val rMove = KeyframeGraphEngine.moveTimestampMs(list, 0, targetMs = 4_250L, durationMs = durMs)
++        list = rMove.first
++        val movedIdx = rMove.second
++        assertEquals(1, movedIdx)
++        assertEquals(4_250L, KeyframeGraphEngine.fracToTimestampMs(list[movedIdx].t, durMs))
++        assertEquals("00:04.250", KeyframeGraphEngine.formatTimestampPrecise(4_250L))
++        assertEquals(4_250L, KeyframeGraphEngine.parseTimestampMs("00:04.250"))
++        assertEquals(1_250L, KeyframeGraphEngine.parseTimestampMs("1.25s"))
++        assertEquals(750L, KeyframeGraphEngine.parseTimestampMs("750ms"))
++        assertNull(KeyframeGraphEngine.parseTimestampMs("not_a_time"))
++
++        // Prev / Next navigation from playhead positions
++        assertNull(KeyframeGraphEngine.findPreviousIndex(list, 0.1f))
++        assertEquals(0, KeyframeGraphEngine.findNextIndex(list, 0.1f))
++        assertEquals(0, KeyframeGraphEngine.findPreviousIndex(list, 0.30f))
++        assertEquals(1, KeyframeGraphEngine.findNextIndex(list, 0.30f))
++        assertEquals(1, KeyframeGraphEngine.findPreviousIndex(list, 0.90f))
++        assertNull(KeyframeGraphEngine.findNextIndex(list, 0.90f))
++
++        // Duplicate near 1.0f must shift cleanly without colliding on an existing node
++        val rEnd = KeyframeGraphEngine.upsertAt(list, 1.0f)
++        val rDup = KeyframeGraphEngine.duplicateAt(rEnd.first, rEnd.second)
++        assertEquals(rEnd.first.size + 1, rDup.first.size)
++        val dupT = rDup.first[rDup.second].t
++        assertTrue("Duplicate of t=1.0 keyframe must shift left below 1.0, got $dupT", dupT < 1.0f)
++
++        // Reverse must invert timestamps AND mirror EaseIn <-> EaseOut + Bézier control points
++        val asym = listOf(
++            Keyframe(0.1f, x = -0.5f, ease = Ease.EaseIn),
++            Keyframe(0.5f, x = 0.2f, ease = Ease.Bezier, cx1 = 0.1f, cy1 = 0.8f, cx2 = 0.4f, cy2 = 0.9f),
++            Keyframe(0.9f, x = 0.8f, ease = Ease.Linear)
++        )
++        val rev = KeyframeGraphEngine.reverseList(asym)
++        assertEquals(0.1f, rev[0].t, 0.001f)
++        assertEquals(0.8f, rev[0].x, 0.001f)
++        assertEquals(Ease.Bezier, rev[0].ease)
++        assertEquals(0.6f, rev[0].cx1, 0.001f)
++        assertEquals(0.1f, rev[0].cy1, 0.001f)
++        assertEquals(Ease.EaseOut, rev[1].ease)
++        assertEquals(-0.5f, rev[2].x, 0.001f)
++
++        // Delete clamps next selection safely
++        val rDel = KeyframeGraphEngine.deleteAt(rev, 2)
++        assertEquals(2, rDel.first.size)
++        assertEquals(1, rDel.second)
++    }
++
++    @Test
++    fun phase3a_viewModelClipPipCaptionKeyframes_playheadSyncSeekingAndPhotoSupport() {
++        val vm = EditorViewModel(app)
++        try {
++            val photoClip = Clip(
++                id = 101L,
++                uri = Uri.parse("content://media/photo/p101"),
++                durationMs = 60_000L,
++                width = 1080,
++                height = 1920,
++                startMs = 0L,
++                endMs = 4_000L,
++                isImage = true,
++                layers = listOf(
++                    TextLayer(id = 301L, text = "Hello Graph", startFrac = 0.25f, endFrac = 0.75f)
++                )
++            )
++            val pip = PipClip(
++                id = 201L,
++                uri = Uri.parse("content://media/pip/p201"),
++                label = "Overlay",
++                durationMs = 4_000L,
++                width = 720,
++                height = 720,
++                offsetMs = 1_000L,
++                startMs = 0L,
++                endMs = 2_000L
++            )
++            vm.clips = listOf(photoClip)
++            vm.selectedId = photoClip.id
++            vm.pipClips = listOf(pip)
++            vm.selectedPipId = pip.id
++            vm.selectedLayerId = 301L
++
++            // Photo clip must honor exact playhead fraction when adding keyframes (Phase 3A bugfix)
++            vm.seekToClipFrac(photoClip, 0.50f)
++            assertEquals(2_000L, vm.playbackClock.positionMs)
++            val addedPhotoIdx = vm.upsertClipKeyframe(0.50f)
++            assertEquals(0, addedPhotoIdx)
++            assertEquals(0.50f, vm.selected!!.keyframes[0].t, 0.001f)
++
++            val dupPhotoIdx = vm.duplicateClipKeyframeTracked(0)
++            assertEquals(2, vm.selected!!.keyframes.size)
++            assertEquals(1, dupPhotoIdx)
++            vm.reverseKeyframes()
++            assertEquals(2, vm.selected!!.keyframes.size)
++
++            // PiP keyframes: upsert, tracked update across sort order, seek sync
++            val pIdx0 = vm.upsertPipKeyframe(pip.id, 0.2f)
++            val pIdx1 = vm.upsertPipKeyframe(pip.id, 0.8f)
++            assertEquals(0, pIdx0)
++            assertEquals(1, pIdx1)
++            val trackedPip = vm.updatePipKeyframeTracked(pip.id, 1) { it.copy(t = 0.05f, scale = 1.6f) }
++            assertEquals(0, trackedPip)
++            assertEquals(1.6f, vm.selectedPip!!.keyframes[0].scale, 0.001f)
++
++            vm.seekToPipFrac(vm.selectedPip!!, 0.50f)
++            assertEquals(2_000L, vm.playbackClock.projectPositionMs)
++
++            // Caption keyframes: upsert, seek within layer window (0.25..0.75 of 4000ms -> 1000..3000ms), copy/clear/paste
++            val tIdx = vm.upsertTextKeyframe(301L, 0.0f)
++            assertEquals(0, tIdx)
++            vm.upsertTextKeyframe(301L, 1.0f)
++            vm.updateTextKeyframeTracked(301L, 1) { it.copy(rotation = 45f, opacity = 0.5f) }
++            vm.seekToCaptionFrac(vm.selected!!, vm.selected!!.layers.first(), 0.50f)
++            assertEquals(2_000L, vm.playbackClock.positionMs)
++
++            vm.copyTextKeyframes(301L)
++            vm.clearTextKeyframes(301L)
++            assertTrue(vm.selected!!.layers.first().keyframes.isEmpty())
++            vm.pasteTextKeyframes(301L)
++            assertEquals(2, vm.selected!!.layers.first().keyframes.size)
++        } finally {
++            vm.multiPipController.releaseExtraPlayers()
++            vm.multiAudioEngine.releaseExtraPlayers()
++            vm.player.release()
++            vm.pipPlayer.release()
++            vm.audioPreviewPlayer.release()
++        }
++    }
++
++    @Test
++    fun phase3a_previewAndExportParity_clipPhotoPipAndCaptionKeyframeEvaluation() {
++        val kfs = listOf(
++            Keyframe(0f, x = -0.4f, y = 0.2f, scale = 0.8f, rotation = -30f, opacity = 0.4f, ease = Ease.Bezier, cx1 = 0.25f, cy1 = 0.1f, cx2 = 0.25f, cy2 = 1f),
++            Keyframe(1f, x = 0.4f, y = -0.2f, scale = 1.6f, rotation = 30f, opacity = 1.0f)
++        )
++        // 1. Video clip: Export matrix at t=0.5 matches paused scrub preview at kfFrac=0.5 AND live preview resuming at liveStartFrac=0.5
++        val videoClip = Clip(
++            id = 401L,
++            uri = Uri.parse("content://media/v/401"),
++            durationMs = 8_000L,
++            width = 1920,
++            height = 1080,
++            startMs = 0L,
++            endMs = 4_000L,
++            speed = 2f,
++            keyframes = kfs
++        )
++        val exportEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = true)
++        val scrubEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = false, kfFrac = 0.5f)
++        val liveResumeEffects = buildVideoEffects(app, videoClip, presentation = null, forExport = false, kfFrac = -1f, liveAnimatePreview = true, liveStartFrac = 0.5f)
++
++        val exportMat = exportEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
++        val scrubMat = scrubEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
++        val liveMat = liveResumeEffects.filterIsInstance<androidx.media3.effect.MatrixTransformation>().first()
++
++        exportMat.getMatrix(0L)
++        val mExport = FloatArray(9).also { exportMat.getMatrix(1_000_000L).getValues(it) }
++        val mScrub = FloatArray(9).also { scrubMat.getMatrix(0L).getValues(it) }
++        val mLiveResume = FloatArray(9).also { liveMat.getMatrix(500_000L).getValues(it) }
++        for (i in 0 until 9) {
++            assertEquals("Video export vs scrub matrix[$i] mismatch", mExport[i], mScrub[i], 0.002f)
++            assertEquals("Video export vs mid-clip live resume matrix[$i] mismatch", mExport[i], mLiveResume[i], 0.002f)
++        }
++
++        // 2. Photo clip: Photo preview transform at t=0.5 matches KeyframeGraphEngine.evaluate(kfs, 0.5f)
++        val photoClip = videoClip.copy(id = 402L, isImage = true, speed = 1f, startMs = 0L, endMs = 4_000L)
++        val expectedKf = KeyframeGraphEngine.evaluate(kfs, 0.5f)
++        val photoXf = PlaybackSyncEngine.evaluatePhotoPreviewTransform(photoClip, 2_000L)
++        assertEquals(expectedKf.scale, photoXf.scaleX, 0.001f)
++        assertEquals(expectedKf.scale, photoXf.scaleY, 0.001f)
++        assertEquals(-expectedKf.rotation, photoXf.rotationDeg, 0.01f)
++        assertEquals(expectedKf.opacity, photoXf.alpha, 0.001f)
++
++        // 3. PiP layer: PreviewCanvas (evaluatePipTransform) vs Export (evaluatePipOverlaySettings) match 1:1
++        val pip = PipClip(
++            id = 403L,
++            uri = Uri.parse("content://media/p/403"),
++            label = "AnimatedPiP",
++            durationMs = 4_000L,
++            width = 1080,
++            height = 1080,
++            offsetMs = 1_000L,
++            startMs = 0L,
++            endMs = 4_000L,
++            x = 0.1f,
++            y = -0.1f,
++            scale = 0.5f,
++            rotation = 10f,
++            opacity = 0.9f,
++            keyframes = kfs
++        )
++        val previewPip = KeyframeGraphEngine.evaluatePipTransform(pip, timelineMs = 3_000L)
++        val exportPip = evaluatePipOverlaySettings(pip, presentationTimeUs = 3_000_000L)
++        assertTrue(previewPip.visible)
++        assertEquals(previewPip.x, exportPip.backgroundFrameAnchor.first, 0.001f)
++        assertEquals(previewPip.y, exportPip.backgroundFrameAnchor.second, 0.001f)
++        assertEquals(previewPip.scale, exportPip.scale.first, 0.001f)
++        assertEquals(previewPip.rotation, exportPip.rotationDegrees, 0.01f)
++        assertEquals(previewPip.opacity, exportPip.alphaScale, 0.001f)
++
++        // 4. Caption layer: preview evaluateCaptionState vs export BitmapOverlay settings parity
++        val layer = TextLayer(id = 404L, text = "Graph Parity", startFrac = 0f, endFrac = 1f, keyframes = kfs)
++        val capClip = photoClip.copy(layers = listOf(layer))
++        val capPreview = evaluateCaptionState(layer, capClip.outputMs, 2_000L)
++        val capExportOverlay = createRichTextOverlay(app, capClip, layer, forExport = true) as androidx.media3.effect.BitmapOverlay
++        capExportOverlay.getOverlaySettings(0L)
++        val capExportSettings = capExportOverlay.getOverlaySettings(2_000_000L)
++        assertEquals(capPreview.x, capExportSettings.backgroundFrameAnchor.first, 0.01f)
++        assertEquals(capPreview.y, capExportSettings.backgroundFrameAnchor.second, 0.01f)
++        assertEquals(capPreview.rotation, capExportSettings.rotationDegrees, 0.05f)
++        assertEquals(capPreview.alpha, capExportSettings.alphaScale, 0.01f)
++        capExportOverlay.release()
++    }
++
++    @Test
++    fun phase3a_schemaV3BackwardCompatibility_preservesAllKeyframePropertiesAndBezierHandles() {
++        assertEquals("Schema version must remain 3 in Phase 3A", 3, PROJECT_SCHEMA_VERSION)
++        val richKfs = listOf(
++            Keyframe(0f, x = -0.5f, y = 0.3f, scale = 0.7f, rotation = -45f, opacity = 0.25f, ease = Ease.Bezier, cx1 = 0.34f, cy1 = 1.35f, cx2 = 0.64f, cy2 = 1.0f),
++            Keyframe(0.5f, x = 0.0f, y = 0.0f, scale = 1.2f, rotation = 15f, opacity = 0.9f, ease = Ease.Smooth),
++            Keyframe(1f, x = 0.6f, y = -0.4f, scale = 1.8f, rotation = 90f, opacity = 1.0f, ease = Ease.EaseOut)
++        )
++        val clip = Clip(
++            id = 501L,
++            uri = Uri.parse("content://media/v/501"),
++            durationMs = 5_000L,
++            width = 1920,
++            height = 1080,
++            keyframes = richKfs,
++            layers = listOf(TextLayer(id = 601L, text = "Title", keyframes = richKfs))
++        )
++        val pip = PipClip(
++            id = 701L,
++            uri = Uri.parse("content://media/p/701"),
++            label = "PiP",
++            durationMs = 3_000L,
++            width = 720,
++            height = 720,
++            keyframes = richKfs
++        )
++
++        val restoredClip = clipFromJson(clip.toJson())
++        val restoredPip = pipFromJson(pip.toJson())
++        assertEquals(3, restoredClip.keyframes.size)
++        assertEquals(Ease.Bezier, restoredClip.keyframes[0].ease)
++        assertEquals(0.34f, restoredClip.keyframes[0].cx1, 0.0001f)
++        assertEquals(1.35f, restoredClip.keyframes[0].cy1, 0.0001f)
++        assertEquals(Ease.Smooth, restoredClip.keyframes[1].ease)
++        assertEquals(3, restoredClip.layers.first().keyframes.size)
++        assertEquals(3, restoredPip.keyframes.size)
++        assertEquals(1.35f, restoredPip.keyframes[0].cy1, 0.0001f)
++    }
+ }
+ 
+ 
+diff --git a/app/src/main/java/com/app/videoeditor/KeyframeGraphEngine.kt b/app/src/main/java/com/app/videoeditor/KeyframeGraphEngine.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/app/videoeditor/KeyframeGraphEngine.kt
+@@ -0,0 +1,465 @@
++package com.app.videoeditor
++
++import java.util.Locale
++import kotlin.math.abs
++import kotlin.math.roundToLong
++
++/**
++ * Animatable channels supported by the Phase 3A Keyframe Graph Editor across Clip, PiP, and Caption targets.
++ */
++enum class KeyframeProperty(
++    val label: String,
++    val shortLabel: String,
++    val minValue: Float,
++    val maxValue: Float,
++    val defaultValue: Float,
++    val fineStep: Float
++) {
++    PosX("Position X", "Pos X", -1.5f, 1.5f, 0f, 0.02f),
++    PosY("Position Y", "Pos Y", -1.5f, 1.5f, 0f, 0.02f),
++    Scale("Scale", "Scale", 0.1f, 3.0f, 1f, 0.05f),
++    Rotation("Rotation", "Rot", -180f, 180f, 0f, 1f),
++    Opacity("Opacity", "Alpha", 0f, 1f, 1f, 0.02f);
++
++    fun read(kf: Keyframe): Float = when (this) {
++        PosX -> kf.x
++        PosY -> kf.y
++        Scale -> kf.scale
++        Rotation -> kf.rotation
++        Opacity -> kf.opacity
++    }
++
++    fun write(kf: Keyframe, value: Float): Keyframe {
++        val v = value.coerceIn(minValue, maxValue)
++        return when (this) {
++            PosX -> kf.copy(x = v)
++            PosY -> kf.copy(y = v)
++            Scale -> kf.copy(scale = v)
++            Rotation -> kf.copy(rotation = v)
++            Opacity -> kf.copy(opacity = v)
++        }
++    }
++
++    /** Maps a property value into [0, 1] for plotting on the vertical graph axis (0 = bottom, 1 = top). */
++    fun toNormalized(value: Float): Float {
++        val span = (maxValue - minValue).coerceAtLeast(0.0001f)
++        return ((value - minValue) / span).coerceIn(0f, 1f)
++    }
++
++    /** Maps a vertical normalized [0, 1] graph coordinate back to the property value range. */
++    fun fromNormalized(norm: Float): Float {
++        val n = norm.coerceIn(0f, 1f)
++        return minValue + (maxValue - minValue) * n
++    }
++
++    fun format(value: Float): String = when (this) {
++        PosX, PosY -> String.format(Locale.US, "%+.2f", value)
++        Scale -> String.format(Locale.US, "%.2fx", value)
++        Rotation -> String.format(Locale.US, "%+.0f°", value)
++        Opacity -> "${(value.coerceIn(0f, 1f) * 100f).toInt()}%"
++    }
++}
++
++/**
++ * Target entity currently being edited in the Keyframe Graph Editor.
++ */
++enum class KeyframeTargetKind(val label: String) {
++    Clip("Main Clip"),
++    Pip("PiP Layer"),
++    Caption("Text / Caption")
++}
++
++/**
++ * Named cubic Bézier motion curve presets for quick professional curve shaping.
++ */
++data class BezierCurvePreset(
++    val id: String,
++    val label: String,
++    val cx1: Float,
++    val cy1: Float,
++    val cx2: Float,
++    val cy2: Float
++)
++
++val BEZIER_CURVE_PRESETS = listOf(
++    BezierCurvePreset("ease_in_out", "Smooth", 0.42f, 0f, 0.58f, 1f),
++    BezierCurvePreset("snappy", "Snappy", 0.16f, 1f, 0.30f, 1f),
++    BezierCurvePreset("fast_in", "Fast In", 0.70f, 0f, 0.84f, 0f),
++    BezierCurvePreset("overshoot", "Overshoot", 0.34f, 1.35f, 0.64f, 1f),
++    BezierCurvePreset("gentle_out", "Gentle", 0.22f, 0.61f, 0.36f, 1f),
++    BezierCurvePreset("slow_start", "Dramatic", 0.65f, 0f, 0.35f, 1f)
++)
++
++/**
++ * Unified evaluated PiP transform used 1:1 by BOTH live PreviewCanvas and Media3 Export.
++ */
++data class EvaluatedPipTransform(
++    val visible: Boolean,
++    val localFrac: Float,
++    val x: Float,
++    val y: Float,
++    val scale: Float,
++    val rotation: Float,
++    val opacity: Float
++)
++
++/**
++ * Pure, deterministic keyframe evaluation, curve sampling, timestamp conversion,
++ * and selection-preserving editing engine shared by Graph Editor UI, ViewModel, Preview, and Export.
++ */
++object KeyframeGraphEngine {
++
++    /**
++     * Evaluates an easing curve factor for segment progress [rawF] in 0..1.
++     * Matches [interpKeyframes] identically so graph rendering and runtime rendering never diverge.
++     */
++    fun evaluateEasingFactor(
++        ease: Ease,
++        rawF: Float,
++        cx1: Float = 0.42f,
++        cy1: Float = 0f,
++        cx2: Float = 0.58f,
++        cy2: Float = 1f
++    ): Float {
++        val f = rawF.coerceIn(0f, 1f)
++        return when (ease) {
++            Ease.Linear -> f
++            Ease.Smooth -> f * f * (3f - 2f * f)
++            Ease.EaseIn -> f * f
++            Ease.EaseOut -> 1f - (1f - f) * (1f - f)
++            Ease.Bezier -> evalCubicBezier(f, cx1, cy1, cx2, cy2)
++        }
++    }
++
++    /**
++     * Evaluates all animatable properties at normalized time [t] (0..1) using the canonical
++     * [interpKeyframes] implementation.
++     */
++    fun evaluate(keyframes: List<Keyframe>, t: Float): Keyframe {
++        val clamped = t.coerceIn(0f, 1f)
++        if (keyframes.isEmpty()) return Keyframe(clamped)
++        return interpKeyframes(keyframes, clamped)
++    }
++
++    fun evaluateProperty(
++        keyframes: List<Keyframe>,
++        property: KeyframeProperty,
++        t: Float
++    ): Float = property.read(evaluate(keyframes, t))
++
++    /**
++     * Samples a dense list of `(t, value)` points across `0f..1f` for rendering the exact
++     * interpolated property curve on the graph canvas, always including exact keyframe timestamps.
++     */
++    fun sampleCurve(
++        keyframes: List<Keyframe>,
++        property: KeyframeProperty,
++        sampleCount: Int = 96
++    ): List<Pair<Float, Float>> {
++        val steps = sampleCount.coerceIn(8, 256)
++        if (keyframes.isEmpty()) {
++            return listOf(0f to property.defaultValue, 1f to property.defaultValue)
++        }
++        val sorted = keyframes.sortedBy { it.t }
++        val ts = LinkedHashSet<Float>(steps + sorted.size + 2)
++        for (i in 0..steps) {
++            ts += i.toFloat() / steps.toFloat()
++        }
++        sorted.forEach { ts += it.t.coerceIn(0f, 1f) }
++        return ts.sorted().map { frac ->
++            frac to evaluateProperty(sorted, property, frac)
++        }
++    }
++
++    /**
++     * Samples a unit easing curve `(u, eased)` across `0..1` for the interactive Bézier / easing preview.
++     */
++    fun sampleSegmentEasing(
++        ease: Ease,
++        cx1: Float = 0.42f,
++        cy1: Float = 0f,
++        cx2: Float = 0.58f,
++        cy2: Float = 1f,
++        steps: Int = 48
++    ): List<Pair<Float, Float>> {
++        val n = steps.coerceIn(4, 128)
++        return (0..n).map { i ->
++            val u = i.toFloat() / n.toFloat()
++            u to evaluateEasingFactor(ease, u, cx1, cy1, cx2, cy2)
++        }
++    }
++
++    /**
++     * Single source of truth for PiP keyframe transform evaluation shared by BOTH
++     * `PreviewCanvas.kt` and `Export.kt::evaluatePipOverlaySettings`.
++     */
++    fun evaluatePipTransform(
++        pip: PipClip,
++        timelineMs: Long,
++        allowSelectedPreviewWhenOutsideWindow: Boolean = false
++    ): EvaluatedPipTransform {
++        if (!pip.visible) {
++            return EvaluatedPipTransform(false, 0f, pip.x, pip.y, 0.001f, pip.rotation, 0f)
++        }
++        val startMs = pip.offsetMs
++        val durMs = pip.outputMs.coerceAtLeast(1L)
++        val endMs = startMs + durMs
++        val inWindow = timelineMs in startMs..endMs
++        if (!inWindow && !allowSelectedPreviewWhenOutsideWindow) {
++            return EvaluatedPipTransform(false, 0f, pip.x, pip.y, 0.001f, pip.rotation, 0f)
++        }
++        val frac = ((timelineMs - startMs).toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
++        val kf = if (pip.keyframes.isNotEmpty()) evaluate(pip.keyframes, frac) else null
++        val x = (pip.x + (kf?.x ?: 0f)).coerceIn(-1.2f, 1.2f)
++        val y = (pip.y + (kf?.y ?: 0f)).coerceIn(-1.2f, 1.2f)
++        val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.05f, 2f)
++        val rot = pip.rotation + (kf?.rotation ?: 0f)
++        val alpha = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
++        return EvaluatedPipTransform(
++            visible = true,
++            localFrac = frac,
++            x = x,
++            y = y,
++            scale = scale,
++            rotation = rot,
++            opacity = alpha
++        )
++    }
++
++    /** Returns the index of the nearest keyframe strictly earlier than [currentFrac]. */
++    fun findPreviousIndex(
++        keyframes: List<Keyframe>,
++        currentFrac: Float,
++        epsilon: Float = 0.004f
++    ): Int? {
++        if (keyframes.isEmpty()) return null
++        val sorted = keyframes.sortedBy { it.t }
++        val target = currentFrac.coerceIn(0f, 1f) - epsilon
++        val idx = sorted.indexOfLast { it.t < target }
++        return if (idx >= 0) idx else null
++    }
++
++    /** Returns the index of the nearest keyframe strictly later than [currentFrac]. */
++    fun findNextIndex(
++        keyframes: List<Keyframe>,
++        currentFrac: Float,
++        epsilon: Float = 0.004f
++    ): Int? {
++        if (keyframes.isEmpty()) return null
++        val sorted = keyframes.sortedBy { it.t }
++        val target = currentFrac.coerceIn(0f, 1f) + epsilon
++        val idx = sorted.indexOfFirst { it.t > target }
++        return if (idx >= 0) idx else null
++    }
++
++    /** Returns the index of a keyframe sitting at [currentFrac] within [tolerance], or null. */
++    fun findIndexAtPlayhead(
++        keyframes: List<Keyframe>,
++        currentFrac: Float,
++        tolerance: Float = 0.015f
++    ): Int? {
++        if (keyframes.isEmpty()) return null
++        val sorted = keyframes.sortedBy { it.t }
++        var bestIdx = -1
++        var bestDist = Float.MAX_VALUE
++        sorted.forEachIndexed { idx, kf ->
++            val d = abs(kf.t - currentFrac)
++            if (d <= tolerance && d < bestDist) {
++                bestDist = d
++                bestIdx = idx
++            }
++        }
++        return if (bestIdx >= 0) bestIdx else null
++    }
++
++    /**
++     * Inserts a new interpolated keyframe at [frac] (or selects/updates an existing keyframe
++     * within [mergeTolerance]), returning `(sortedList, activeIndex)`.
++     */
++    fun upsertAt(
++        keyframes: List<Keyframe>,
++        frac: Float,
++        mergeTolerance: Float = 0.008f
++    ): Pair<List<Keyframe>, Int> {
++        val sorted = keyframes.sortedBy { it.t }
++        val t = frac.coerceIn(0f, 1f)
++        val existingIdx = findIndexAtPlayhead(sorted, t, mergeTolerance)
++        if (existingIdx != null) {
++            return sorted to existingIdx
++        }
++        val inserted = evaluate(sorted, t).copy(t = t)
++        val indexed = (sorted.mapIndexed { i, kf -> i to kf } + (-1 to inserted))
++            .sortedBy { it.second.t }
++        val newList = indexed.map { it.second }
++        val newIdx = indexed.indexOfFirst { it.first == -1 }.coerceIn(0, newList.lastIndex)
++        return newList to newIdx
++    }
++
++    /**
++     * Updates the keyframe at [index], re-sorts by timestamp `t`, and returns the **tracked new index**
++     * so dragging a keyframe past its neighbor never loses selection!
++     */
++    fun updateAt(
++        keyframes: List<Keyframe>,
++        index: Int,
++        transform: (Keyframe) -> Keyframe
++    ): Pair<List<Keyframe>, Int> {
++        val sorted = keyframes.sortedBy { it.t }
++        if (index !in sorted.indices) return sorted to index.coerceIn(0, sorted.lastIndex.coerceAtLeast(0))
++        val updated = transform(sorted[index]).let { kf ->
++            kf.copy(
++                t = kf.t.coerceIn(0f, 1f),
++                x = kf.x.coerceIn(KeyframeProperty.PosX.minValue, KeyframeProperty.PosX.maxValue),
++                y = kf.y.coerceIn(KeyframeProperty.PosY.minValue, KeyframeProperty.PosY.maxValue),
++                scale = kf.scale.coerceIn(KeyframeProperty.Scale.minValue, KeyframeProperty.Scale.maxValue),
++                rotation = kf.rotation.coerceIn(KeyframeProperty.Rotation.minValue, KeyframeProperty.Rotation.maxValue),
++                opacity = kf.opacity.coerceIn(KeyframeProperty.Opacity.minValue, KeyframeProperty.Opacity.maxValue),
++                cx1 = kf.cx1.coerceIn(0f, 1f),
++                cy1 = kf.cy1.coerceIn(-0.6f, 1.6f),
++                cx2 = kf.cx2.coerceIn(0f, 1f),
++                cy2 = kf.cy2.coerceIn(-0.6f, 1.6f)
++            )
++        }
++        val tagged = sorted.mapIndexed { i, kf ->
++            (i == index) to (if (i == index) updated else kf)
++        }.sortedWith(compareBy<Pair<Boolean, Keyframe>> { it.second.t }.thenBy { if (it.first) 1 else 0 })
++        val newList = tagged.map { it.second }
++        val newIdx = tagged.indexOfFirst { it.first }.coerceIn(0, newList.lastIndex)
++        return newList to newIdx
++    }
++
++    /** Moves the keyframe at [index] to an exact millisecond timestamp within [durationMs]. */
++    fun moveTimestampMs(
++        keyframes: List<Keyframe>,
++        index: Int,
++        targetMs: Long,
++        durationMs: Long
++    ): Pair<List<Keyframe>, Int> {
++        val frac = timestampMsToFrac(targetMs, durationMs)
++        return updateAt(keyframes, index) { it.copy(t = frac) }
++    }
++
++    /**
++     * Duplicates the keyframe at [index] slightly forward (or backward if near `1.0f`)
++     * without colliding onto an existing keyframe timestamp.
++     */
++    fun duplicateAt(
++        keyframes: List<Keyframe>,
++        index: Int,
++        offsetFrac: Float = 0.08f
++    ): Pair<List<Keyframe>, Int> {
++        val sorted = keyframes.sortedBy { it.t }
++        if (index !in sorted.indices) return sorted to 0
++        val src = sorted[index]
++        val candidates = listOf(
++            (src.t + offsetFrac).coerceIn(0f, 1f),
++            (src.t - offsetFrac).coerceIn(0f, 1f),
++            (src.t + offsetFrac * 0.5f).coerceIn(0f, 1f),
++            (src.t - offsetFrac * 0.5f).coerceIn(0f, 1f),
++            (src.t + 0.02f).coerceIn(0f, 1f),
++            (src.t - 0.02f).coerceIn(0f, 1f)
++        )
++        val chosenT = candidates.firstOrNull { cand ->
++            sorted.none { abs(it.t - cand) < 0.005f }
++        } ?: (src.t + 0.01f).coerceIn(0f, 1f)
++        val dup = src.copy(t = chosenT)
++        val tagged = (sorted.map { false to it } + (true to dup))
++            .sortedBy { it.second.t }
++        val newList = tagged.map { it.second }
++        val newIdx = tagged.indexOfFirst { it.first }.coerceIn(0, newList.lastIndex)
++        return newList to newIdx
++    }
++
++    /** Deletes keyframe at [index] and returns `(updatedList, clampedNextSelection)`. */
++    fun deleteAt(
++        keyframes: List<Keyframe>,
++        index: Int
++    ): Pair<List<Keyframe>, Int> {
++        val sorted = keyframes.sortedBy { it.t }
++        if (index !in sorted.indices) return sorted to 0
++        val remaining = sorted.filterIndexed { i, _ -> i != index }
++        val nextSel = if (remaining.isEmpty()) 0 else index.coerceIn(0, remaining.lastIndex)
++        return remaining to nextSel
++    }
++
++    /**
++     * Reverses a keyframe animation in time (`t -> 1 - t`) AND mirrors each segment's easing
++     * (`EaseIn` <-> `EaseOut`, Bézier control points mirrored around (0.5, 0.5)) so the motion
++     * plays backwards identically.
++     */
++    fun reverseList(keyframes: List<Keyframe>): List<Keyframe> {
++        if (keyframes.size < 2) return keyframes.map { it.copy(t = (1f - it.t).coerceIn(0f, 1f)) }
++        val sorted = keyframes.sortedBy { it.t }
++        val reversedNodes = sorted.reversed()
++        return reversedNodes.mapIndexed { i, kf ->
++            // Outgoing segment i -> i+1 in reversed list corresponds to incoming segment (origIdx - 1) -> origIdx
++            val origSegmentSource = if (i < reversedNodes.lastIndex) reversedNodes[i + 1] else kf
++            val mirroredEase = when (origSegmentSource.ease) {
++                Ease.EaseIn -> Ease.EaseOut
++                Ease.EaseOut -> Ease.EaseIn
++                else -> origSegmentSource.ease
++            }
++            val mirroredCx1 = (1f - origSegmentSource.cx2).coerceIn(0f, 1f)
++            val mirroredCy1 = (1f - origSegmentSource.cy2).coerceIn(-0.6f, 1.6f)
++            val mirroredCx2 = (1f - origSegmentSource.cx1).coerceIn(0f, 1f)
++            val mirroredCy2 = (1f - origSegmentSource.cy1).coerceIn(-0.6f, 1.6f)
++            kf.copy(
++                t = (1f - kf.t).coerceIn(0f, 1f),
++                ease = mirroredEase,
++                cx1 = mirroredCx1,
++                cy1 = mirroredCy1,
++                cx2 = mirroredCx2,
++                cy2 = mirroredCy2
++            )
++        }.sortedBy { it.t }
++    }
++
++    fun fracToTimestampMs(frac: Float, durationMs: Long): Long {
++        val safeDur = durationMs.coerceAtLeast(1L)
++        return (frac.coerceIn(0f, 1f) * safeDur.toFloat()).roundToLong().coerceIn(0L, safeDur)
++    }
++
++    fun timestampMsToFrac(ms: Long, durationMs: Long): Float {
++        val safeDur = durationMs.coerceAtLeast(1L)
++        return (ms.coerceIn(0L, safeDur).toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
++    }
++
++    /** Formats a millisecond timestamp as `MM:SS.mmm` for precise keyframe editing. */
++    fun formatTimestampPrecise(ms: Long): String {
++        val clamped = ms.coerceAtLeast(0L)
++        val mins = clamped / 60_000L
++        val secs = (clamped % 60_000L) / 1000L
++        val millis = clamped % 1000L
++        return String.format(Locale.US, "%02d:%02d.%03d", mins, secs, millis)
++    }
++
++    /** Compact axis tick label (`1.2s` or `0.25s`). */
++    fun formatTimestampShort(ms: Long): String {
++        val s = ms.coerceAtLeast(0L) / 1000f
++        return if (s < 10f) String.format(Locale.US, "%.2fs", s) else String.format(Locale.US, "%.1fs", s)
++    }
++
++    /**
++     * Parses user-entered timestamps in `MM:SS.mmm`, `SS.mmm`, or raw milliseconds (e.g. `1250ms` or `00:01.250`).
++     * Returns null if invalid.
++     */
++    fun parseTimestampMs(raw: String): Long? {
++        val s = raw.trim().lowercase(Locale.US)
++        if (s.isEmpty()) return null
++        if (s.endsWith("ms")) {
++            return s.removeSuffix("ms").trim().toLongOrNull()?.coerceAtLeast(0L)
++        }
++        val clean = s.removeSuffix("s").trim()
++        if (':' in clean) {
++            val parts = clean.split(':')
++            if (parts.size != 2) return null
++            val mins = parts[0].toLongOrNull() ?: return null
++            val secDouble = parts[1].toDoubleOrNull() ?: return null
++            if (mins < 0L || secDouble < 0.0) return null
++            return (mins * 60_000L) + (secDouble * 1000.0).roundToLong()
++        }
++        val secDouble = clean.toDoubleOrNull() ?: return null
++        if (secDouble < 0.0) return null
++        return (secDouble * 1000.0).roundToLong()
++    }
++}
+diff --git a/app/src/main/java/com/app/videoeditor/ui/KeyframeGraphEditor.kt b/app/src/main/java/com/app/videoeditor/ui/KeyframeGraphEditor.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/app/videoeditor/ui/KeyframeGraphEditor.kt
+@@ -0,0 +1,1072 @@
++package com.app.videoeditor.ui
++
++import androidx.compose.foundation.Canvas
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.gestures.detectDragGestures
++import androidx.compose.foundation.gestures.detectTapGestures
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.rounded.Add
++import androidx.compose.material.icons.rounded.ContentCopy
++import androidx.compose.material.icons.rounded.DeleteOutline
++import androidx.compose.material.icons.rounded.Edit
++import androidx.compose.material.icons.rounded.ExpandLess
++import androidx.compose.material.icons.rounded.ExpandMore
++import androidx.compose.material.icons.rounded.SkipNext
++import androidx.compose.material.icons.rounded.SkipPrevious
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.AssistChip
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberUpdatedState
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.Path
++import androidx.compose.ui.graphics.PathEffect
++import androidx.compose.ui.graphics.StrokeCap
++import androidx.compose.ui.graphics.drawscope.Stroke
++import androidx.compose.ui.hapticfeedback.HapticFeedbackType
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.platform.LocalHapticFeedback
++import androidx.compose.ui.platform.testTag
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import com.app.videoeditor.BEZIER_CURVE_PRESETS
++import com.app.videoeditor.Clip
++import com.app.videoeditor.Ease
++import com.app.videoeditor.EditorViewModel
++import com.app.videoeditor.Keyframe
++import com.app.videoeditor.KeyframeGraphEngine
++import com.app.videoeditor.KeyframeProperty
++import com.app.videoeditor.KeyframeTargetKind
++import com.app.videoeditor.R
++import com.app.videoeditor.ui.theme.LocalStudioColors
++import com.app.videoeditor.ui.theme.StudioColors
++import java.util.Locale
++import kotlin.math.hypot
++
++/**
++ * Phase 3A Professional Keyframe Graph Editor built on the Obsidian Frame design system.
++ * Supports Main Clip (video & photo), PiP layers, and Text/Caption layers with live timeline sync.
++ */
++@Composable
++fun KeyframeGraphEditor(
++    vm: EditorViewModel,
++    clip: Clip,
++    selIndex: Int,
++    onSelIndex: (Int) -> Unit,
++    targetKind: KeyframeTargetKind = KeyframeTargetKind.Clip,
++    onTargetKindChange: (KeyframeTargetKind) -> Unit = {}
++) {
++    val colors = LocalStudioColors.current
++    val haptic = LocalHapticFeedback.current
++
++    val activePip = vm.selectedPip ?: vm.pipClips.firstOrNull()
++    val activeLayer = clip.layers.firstOrNull { it.id == vm.selectedLayerId } ?: clip.layers.firstOrNull()
++    val resolvedTarget = when (targetKind) {
++        KeyframeTargetKind.Pip -> if (activePip != null) KeyframeTargetKind.Pip else KeyframeTargetKind.Clip
++        KeyframeTargetKind.Caption -> if (activeLayer != null) KeyframeTargetKind.Caption else KeyframeTargetKind.Clip
++        KeyframeTargetKind.Clip -> KeyframeTargetKind.Clip
++    }
++
++    var activeProp by remember { mutableStateOf(KeyframeProperty.Scale) }
++    var showGhostCurves by remember { mutableStateOf(true) }
++    var showAllSliders by remember { mutableStateOf(false) }
++    var showTimestampDialog by remember { mutableStateOf(false) }
++
++    // Resolve target keyframes, duration, and live normalized playhead position
++    val keyframes: List<Keyframe> = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> clip.keyframes.sortedBy { it.t }
++        KeyframeTargetKind.Pip -> activePip?.keyframes?.sortedBy { it.t }.orEmpty()
++        KeyframeTargetKind.Caption -> activeLayer?.keyframes?.sortedBy { it.t }.orEmpty()
++    }
++    val durationMs: Long = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> clip.outputMs.coerceAtLeast(100L)
++        KeyframeTargetKind.Pip -> (activePip?.outputMs ?: 1000L).coerceAtLeast(100L)
++        KeyframeTargetKind.Caption -> {
++            val span = ((activeLayer?.endFrac ?: 1f) - (activeLayer?.startFrac ?: 0f)).coerceAtLeast(0.05f)
++            (clip.outputMs * span).toLong().coerceAtLeast(100L)
++        }
++    }
++    val playheadFrac: Float = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> {
++            val dur = (if (clip.isImage) clip.outputMs else clip.trimmedMs).coerceAtLeast(1L)
++            (vm.playbackClock.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
++        }
++        KeyframeTargetKind.Pip -> {
++            val p = activePip
++            if (p != null && p.outputMs > 0L) {
++                ((vm.playbackClock.projectPositionMs - p.offsetMs).toFloat() / p.outputMs.toFloat()).coerceIn(0f, 1f)
++            } else 0f
++        }
++        KeyframeTargetKind.Caption -> {
++            val l = activeLayer
++            if (l != null) {
++                val dur = (if (clip.isImage) clip.outputMs else clip.trimmedMs).coerceAtLeast(1L)
++                val clipFrac = (vm.playbackClock.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
++                val span = (l.endFrac - l.startFrac).coerceAtLeast(0.01f)
++                ((clipFrac - l.startFrac) / span).coerceIn(0f, 1f)
++            } else 0f
++        }
++    }
++
++    fun seekToFrac(frac: Float) {
++        when (resolvedTarget) {
++            KeyframeTargetKind.Clip -> vm.seekToClipFrac(clip, frac)
++            KeyframeTargetKind.Pip -> activePip?.let { vm.seekToPipFrac(it, frac) }
++            KeyframeTargetKind.Caption -> activeLayer?.let { vm.seekToCaptionFrac(clip, it, frac) }
++        }
++    }
++
++    fun upsertAt(frac: Float): Int = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> vm.upsertClipKeyframe(frac)
++        KeyframeTargetKind.Pip -> activePip?.let { vm.upsertPipKeyframe(it.id, frac) } ?: 0
++        KeyframeTargetKind.Caption -> activeLayer?.let { vm.upsertTextKeyframe(it.id, frac) } ?: 0
++    }
++
++    fun updateTracked(index: Int, transform: (Keyframe) -> Keyframe): Int = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> vm.updateClipKeyframeTracked(index, transform)
++        KeyframeTargetKind.Pip -> activePip?.let { vm.updatePipKeyframeTracked(it.id, index, transform) } ?: 0
++        KeyframeTargetKind.Caption -> activeLayer?.let { vm.updateTextKeyframeTracked(it.id, index, transform) } ?: 0
++    }
++
++    fun duplicateTracked(index: Int): Int = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> vm.duplicateClipKeyframeTracked(index)
++        KeyframeTargetKind.Pip -> activePip?.let { vm.duplicatePipKeyframe(it.id, index) } ?: 0
++        KeyframeTargetKind.Caption -> activeLayer?.let { vm.duplicateTextKeyframe(it.id, index) } ?: 0
++    }
++
++    fun deleteTracked(index: Int): Int = when (resolvedTarget) {
++        KeyframeTargetKind.Clip -> vm.deleteClipKeyframeTracked(index)
++        KeyframeTargetKind.Pip -> activePip?.let { vm.deletePipKeyframeTracked(it.id, index) } ?: 0
++        KeyframeTargetKind.Caption -> activeLayer?.let { vm.deleteTextKeyframeTracked(it.id, index) } ?: 0
++    }
++
++    val safeSel = if (keyframes.isEmpty()) 0 else selIndex.coerceIn(0, keyframes.lastIndex)
++    val selectedKf = keyframes.getOrNull(safeSel)
++    val prevIdx = KeyframeGraphEngine.findPreviousIndex(keyframes, playheadFrac)
++    val nextIdx = KeyframeGraphEngine.findNextIndex(keyframes, playheadFrac)
++    val atPlayheadIdx = KeyframeGraphEngine.findIndexAtPlayhead(keyframes, playheadFrac)
++    val activeAccent = propertyAccentColor(activeProp, colors)
++
++    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.testTag("keyframe_graph_editor")) {
++        // 1. Target Switcher (shown whenever PiP or Caption layers exist)
++        if (activePip != null || activeLayer != null) {
++            Row(
++                Modifier.horizontalScroll(rememberScrollState()),
++                horizontalArrangement = Arrangement.spacedBy(6.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                FilterChip(
++                    selected = resolvedTarget == KeyframeTargetKind.Clip,
++                    onClick = { onTargetKindChange(KeyframeTargetKind.Clip); onSelIndex(0) },
++                    label = { Text("Main Clip") },
++                    modifier = Modifier.testTag("kf_target_clip")
++                )
++                if (activePip != null) {
++                    FilterChip(
++                        selected = resolvedTarget == KeyframeTargetKind.Pip,
++                        onClick = { onTargetKindChange(KeyframeTargetKind.Pip); onSelIndex(0) },
++                        label = { Text("PiP: ${activePip.label.take(12)}") },
++                        modifier = Modifier.testTag("kf_target_pip")
++                    )
++                }
++                if (activeLayer != null) {
++                    FilterChip(
++                        selected = resolvedTarget == KeyframeTargetKind.Caption,
++                        onClick = { onTargetKindChange(KeyframeTargetKind.Caption); onSelIndex(0) },
++                        label = { Text("Text: ${activeLayer.text.take(10)}") },
++                        modifier = Modifier.testTag("kf_target_caption")
++                    )
++                }
++            }
++        }
++
++        // 2. Animation Transport & Keyframe Bar (Prev / Add / Next / Duplicate / Delete)
++        Row(
++            modifier = Modifier
++                .fillMaxWidth()
++                .clip(RoundedCornerShape(10.dp))
++                .background(colors.bg)
++                .border(0.8.dp, colors.border, RoundedCornerShape(10.dp))
++                .padding(horizontal = 4.dp, vertical = 2.dp),
++            verticalAlignment = Alignment.CenterVertically
++        ) {
++            IconButton(
++                onClick = {
++                    val idx = prevIdx ?: if (keyframes.isNotEmpty()) 0 else return@IconButton
++                    onSelIndex(idx)
++                    seekToFrac(keyframes[idx].t)
++                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
++                },
++                enabled = prevIdx != null,
++                modifier = Modifier.testTag("kf_prev_button")
++            ) {
++                Icon(
++                    Icons.Rounded.SkipPrevious,
++                    contentDescription = stringResource(R.string.kf_prev),
++                    tint = if (prevIdx != null) colors.keyframeAccent else colors.textSecondary.copy(alpha = 0.35f)
++                )
++            }
++            IconButton(
++                onClick = {
++                    val newIdx = upsertAt(playheadFrac)
++                    onSelIndex(newIdx)
++                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
++                },
++                modifier = Modifier.testTag("kf_add_button")
++            ) {
++                Icon(
++                    Icons.Rounded.Add,
++                    contentDescription = stringResource(R.string.kf_add),
++                    tint = if (atPlayheadIdx != null) colors.tallyAccent else colors.keyframeAccent
++                )
++            }
++            IconButton(
++                onClick = {
++                    val idx = nextIdx ?: return@IconButton
++                    onSelIndex(idx)
++                    seekToFrac(keyframes[idx].t)
++                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
++                },
++                enabled = nextIdx != null,
++                modifier = Modifier.testTag("kf_next_button")
++            ) {
++                Icon(
++                    Icons.Rounded.SkipNext,
++                    contentDescription = stringResource(R.string.kf_next),
++                    tint = if (nextIdx != null) colors.keyframeAccent else colors.textSecondary.copy(alpha = 0.35f)
++                )
++            }
++            Column(
++                modifier = Modifier
++                    .weight(1f)
++                    .heightIn(min = 48.dp)
++                    .clip(RoundedCornerShape(8.dp))
++                    .clickable(enabled = selectedKf != null) { showTimestampDialog = true }
++                    .padding(horizontal = 6.dp),
++                verticalArrangement = Arrangement.Center,
++                horizontalAlignment = Alignment.CenterHorizontally
++            ) {
++                val playMs = KeyframeGraphEngine.fracToTimestampMs(playheadFrac, durationMs)
++                val statusTop = if (selectedKf != null) {
++                    "KF ${safeSel + 1}/${keyframes.size} · ${activeProp.format(activeProp.read(selectedKf))}"
++                } else {
++                    "No keyframes · tap +"
++                }
++                Text(
++                    statusTop,
++                    style = MaterialTheme.typography.labelSmall,
++                    color = if (selectedKf != null) activeAccent else colors.textSecondary,
++                    maxLines = 1
++                )
++                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
++                    Text(
++                        KeyframeGraphEngine.formatTimestampPrecise(
++                            selectedKf?.let { KeyframeGraphEngine.fracToTimestampMs(it.t, durationMs) } ?: playMs
++                        ),
++                        style = MaterialTheme.typography.labelSmall,
++                        color = colors.textPrimary
++                    )
++                    if (selectedKf != null) {
++                        Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(11.dp), tint = colors.textSecondary)
++                    }
++                }
++            }
++            IconButton(
++                onClick = {
++                    val newIdx = duplicateTracked(safeSel)
++                    onSelIndex(newIdx)
++                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
++                },
++                enabled = selectedKf != null,
++                modifier = Modifier.testTag("kf_duplicate_button")
++            ) {
++                Icon(
++                    Icons.Rounded.ContentCopy,
++                    contentDescription = stringResource(R.string.kf_duplicate),
++                    tint = if (selectedKf != null) colors.textPrimary else colors.textSecondary.copy(alpha = 0.35f)
++                )
++            }
++            IconButton(
++                onClick = {
++                    val nextSel = deleteTracked(safeSel)
++                    onSelIndex(nextSel)
++                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
++                },
++                enabled = selectedKf != null,
++                modifier = Modifier.testTag("kf_delete_button")
++            ) {
++                Icon(
++                    Icons.Rounded.DeleteOutline,
++                    contentDescription = stringResource(R.string.kf_delete),
++                    tint = if (selectedKf != null) colors.danger else colors.textSecondary.copy(alpha = 0.35f)
++                )
++            }
++        }
++
++        // 3. Property Channel Selector Pills
++        Row(
++            Modifier.horizontalScroll(rememberScrollState()),
++            horizontalArrangement = Arrangement.spacedBy(6.dp),
++            verticalAlignment = Alignment.CenterVertically
++        ) {
++            KeyframeProperty.values().forEach { prop ->
++                val accent = propertyAccentColor(prop, colors)
++                FilterChip(
++                    selected = activeProp == prop,
++                    onClick = { activeProp = prop },
++                    label = {
++                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
++                            Box(Modifier.size(7.dp).background(accent, CircleShape))
++                            Text(prop.shortLabel)
++                        }
++                    },
++                    modifier = Modifier.testTag("kf_prop_${prop.name}")
++                )
++            }
++            FilterChip(
++                selected = showGhostCurves,
++                onClick = { showGhostCurves = !showGhostCurves },
++                label = { Text("Ghost") },
++                modifier = Modifier.testTag("kf_ghost_toggle")
++            )
++        }
++
++        // 4. Interactive Value Graph & Keyframe Timeline Canvas
++        KeyframeValueGraphCanvas(
++            keyframes = keyframes,
++            selectedIndex = safeSel,
++            activeProperty = activeProp,
++            playheadFrac = playheadFrac,
++            durationMs = durationMs,
++            showGhostCurves = showGhostCurves,
++            accentColor = activeAccent,
++            onSelectAndSeek = { idx ->
++                onSelIndex(idx)
++                keyframes.getOrNull(idx)?.let { seekToFrac(it.t) }
++            },
++            onDragKeyframe = { idx, newT, newVal ->
++                val trackedIdx = updateTracked(idx) { kf ->
++                    activeProp.write(kf.copy(t = newT), newVal)
++                }
++                onSelIndex(trackedIdx)
++                seekToFrac(newT)
++                trackedIdx
++            },
++            onScrubPlayhead = { frac ->
++                seekToFrac(frac)
++                KeyframeGraphEngine.findIndexAtPlayhead(keyframes, frac)?.let { onSelIndex(it) }
++            },
++            onDoubleTapAdd = { frac, value ->
++                val insertedIdx = upsertAt(frac)
++                val trackedIdx = updateTracked(insertedIdx) { kf -> activeProp.write(kf, value) }
++                onSelIndex(trackedIdx)
++                seekToFrac(frac)
++                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
++            }
++        )
++
++        // 5. Keyframe Diamond Rail & Quick Utilities
++        if (keyframes.isNotEmpty()) {
++            Row(
++                Modifier.horizontalScroll(rememberScrollState()),
++                horizontalArrangement = Arrangement.spacedBy(6.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                keyframes.forEachIndexed { idx, kf ->
++                    val kfMs = KeyframeGraphEngine.fracToTimestampMs(kf.t, durationMs)
++                    FilterChip(
++                        selected = idx == safeSel,
++                        onClick = {
++                            onSelIndex(idx)
++                            seekToFrac(kf.t)
++                        },
++                        label = { Text("◆ ${KeyframeGraphEngine.formatTimestampShort(kfMs)}") },
++                        modifier = Modifier.testTag("kf_node_chip_$idx")
++                    )
++                }
++            }
++        }
++
++        // 6. Selected Keyframe Precision Controls (Timestamp Nudge, Active Property, Easing & Bézier)
++        if (selectedKf != null) {
++            val selectedMs = KeyframeGraphEngine.fracToTimestampMs(selectedKf.t, durationMs)
++            // Precision timestamp nudge strip
++            Row(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .clip(RoundedCornerShape(10.dp))
++                    .background(colors.panel)
++                    .border(0.6.dp, colors.border, RoundedCornerShape(10.dp))
++                    .padding(horizontal = 6.dp, vertical = 2.dp),
++                verticalAlignment = Alignment.CenterVertically,
++                horizontalArrangement = Arrangement.SpaceBetween
++            ) {
++                TextButton(
++                    onClick = {
++                        val nextMs = (selectedMs - 100L).coerceAtLeast(0L)
++                        val newFrac = KeyframeGraphEngine.timestampMsToFrac(nextMs, durationMs)
++                        val idx = updateTracked(safeSel) { it.copy(t = newFrac) }
++                        onSelIndex(idx); seekToFrac(newFrac)
++                    },
++                    modifier = Modifier.heightIn(min = 48.dp).testTag("kf_nudge_minus_100")
++                ) { Text("-0.1s", style = MaterialTheme.typography.labelSmall) }
++                TextButton(
++                    onClick = {
++                        val nextMs = (selectedMs - 33L).coerceAtLeast(0L)
++                        val newFrac = KeyframeGraphEngine.timestampMsToFrac(nextMs, durationMs)
++                        val idx = updateTracked(safeSel) { it.copy(t = newFrac) }
++                        onSelIndex(idx); seekToFrac(newFrac)
++                    },
++                    modifier = Modifier.heightIn(min = 48.dp).testTag("kf_nudge_minus_frame")
++                ) { Text("-1f", style = MaterialTheme.typography.labelSmall) }
++                TextButton(
++                    onClick = { showTimestampDialog = true },
++                    modifier = Modifier.heightIn(min = 48.dp).testTag("kf_edit_timestamp_button")
++                ) {
++                    Text(
++                        KeyframeGraphEngine.formatTimestampPrecise(selectedMs),
++                        style = MaterialTheme.typography.labelMedium,
++                        color = colors.keyframeAccent,
++                        fontWeight = FontWeight.SemiBold
++                    )
++                }
++                TextButton(
++                    onClick = {
++                        val nextMs = (selectedMs + 33L).coerceAtMost(durationMs)
++                        val newFrac = KeyframeGraphEngine.timestampMsToFrac(nextMs, durationMs)
++                        val idx = updateTracked(safeSel) { it.copy(t = newFrac) }
++                        onSelIndex(idx); seekToFrac(newFrac)
++                    },
++                    modifier = Modifier.heightIn(min = 48.dp).testTag("kf_nudge_plus_frame")
++                ) { Text("+1f", style = MaterialTheme.typography.labelSmall) }
++                TextButton(
++                    onClick = {
++                        val nextMs = (selectedMs + 100L).coerceAtMost(durationMs)
++                        val newFrac = KeyframeGraphEngine.timestampMsToFrac(nextMs, durationMs)
++                        val idx = updateTracked(safeSel) { it.copy(t = newFrac) }
++                        onSelIndex(idx); seekToFrac(newFrac)
++                    },
++                    modifier = Modifier.heightIn(min = 48.dp).testTag("kf_nudge_plus_100")
++                ) { Text("+0.1s", style = MaterialTheme.typography.labelSmall) }
++            }
++
++            // Active channel precision slider
++            StudioPrecisionSlider(
++                label = activeProp.label,
++                value = activeProp.read(selectedKf),
++                range = activeProp.minValue..activeProp.maxValue,
++                shown = activeProp.format(activeProp.read(selectedKf)),
++                defaultValue = activeProp.defaultValue
++            ) { v ->
++                val idx = updateTracked(safeSel) { activeProp.write(it, v) }
++                onSelIndex(idx)
++            }
++
++            // Interpolation curve selector (Linear, Ease In-Out, Ease In, Ease Out, Bézier)
++            Text("Interpolation Curve", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
++            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                Ease.values().forEach { e ->
++                    FilterChip(
++                        selected = selectedKf.ease == e,
++                        onClick = {
++                            val idx = updateTracked(safeSel) { it.copy(ease = e) }
++                            onSelIndex(idx)
++                        },
++                        label = { Text(e.label) },
++                        modifier = Modifier.testTag("kf_ease_${e.name}")
++                    )
++                }
++            }
++
++            // Interactive Cubic Bézier handle canvas & presets
++            if (selectedKf.ease == Ease.Bezier) {
++                InteractiveBezierHandleEditor(
++                    cx1 = selectedKf.cx1,
++                    cy1 = selectedKf.cy1,
++                    cx2 = selectedKf.cx2,
++                    cy2 = selectedKf.cy2,
++                    accentColor = activeAccent,
++                    onUpdateHandles = { x1, y1, x2, y2 ->
++                        val idx = updateTracked(safeSel) {
++                            it.copy(cx1 = x1, cy1 = y1, cx2 = x2, cy2 = y2)
++                        }
++                        onSelIndex(idx)
++                    }
++                )
++            }
++
++            // Expandable All Properties Sliders
++            Row(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .heightIn(min = 48.dp)
++                    .clip(RoundedCornerShape(8.dp))
++                    .clickable { showAllSliders = !showAllSliders }
++                    .padding(horizontal = 6.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                Text(
++                    "All Keyframe Channels",
++                    modifier = Modifier.weight(1f),
++                    style = MaterialTheme.typography.labelMedium,
++                    color = colors.textSecondary
++                )
++                Icon(
++                    if (showAllSliders) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
++                    contentDescription = if (showAllSliders) "Collapse all channels" else "Expand all channels",
++                    tint = colors.textSecondary
++                )
++            }
++            if (showAllSliders) {
++                KeyframeProperty.values().filter { it != activeProp }.forEach { prop ->
++                    StudioPrecisionSlider(
++                        label = prop.label,
++                        value = prop.read(selectedKf),
++                        range = prop.minValue..prop.maxValue,
++                        shown = prop.format(prop.read(selectedKf)),
++                        defaultValue = prop.defaultValue
++                    ) { v ->
++                        val idx = updateTracked(safeSel) { prop.write(it, v) }
++                        onSelIndex(idx)
++                    }
++                }
++            }
++        }
++
++        // 7. Batch Actions & Quick Motion Presets
++        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++            AssistChip(
++                onClick = {
++                    when (resolvedTarget) {
++                        KeyframeTargetKind.Clip -> vm.copyClipKeyframes()
++                        KeyframeTargetKind.Pip -> activePip?.let { vm.copyPipKeyframes(it.id) }
++                        KeyframeTargetKind.Caption -> activeLayer?.let { vm.copyTextKeyframes(it.id) }
++                    }
++                },
++                enabled = keyframes.isNotEmpty(),
++                label = { Text("Copy") },
++                modifier = Modifier.testTag("kf_copy_button")
++            )
++            AssistChip(
++                onClick = {
++                    when (resolvedTarget) {
++                        KeyframeTargetKind.Clip -> vm.pasteClipKeyframes()
++                        KeyframeTargetKind.Pip -> activePip?.let { vm.pastePipKeyframes(it.id) }
++                        KeyframeTargetKind.Caption -> activeLayer?.let { vm.pasteTextKeyframes(it.id) }
++                    }
++                    onSelIndex(0)
++                },
++                enabled = vm.copiedKeyframes.isNotEmpty(),
++                label = { Text("Paste") },
++                modifier = Modifier.testTag("kf_paste_button")
++            )
++            AssistChip(
++                onClick = {
++                    when (resolvedTarget) {
++                        KeyframeTargetKind.Clip -> vm.reverseKeyframes()
++                        KeyframeTargetKind.Pip -> activePip?.let { vm.reversePipKeyframes(it.id) }
++                        KeyframeTargetKind.Caption -> activeLayer?.let { vm.reverseTextKeyframes(it.id) }
++                    }
++                    onSelIndex(0)
++                },
++                enabled = keyframes.size >= 2,
++                label = { Text("Reverse") },
++                modifier = Modifier.testTag("kf_reverse_button")
++            )
++            OutlinedButton(
++                onClick = {
++                    when (resolvedTarget) {
++                        KeyframeTargetKind.Clip -> vm.clearKeyframes()
++                        KeyframeTargetKind.Pip -> activePip?.let { vm.clearPipKeyframes(it.id) }
++                        KeyframeTargetKind.Caption -> activeLayer?.let { vm.clearTextKeyframes(it.id) }
++                    }
++                    onSelIndex(0)
++                },
++                enabled = keyframes.isNotEmpty(),
++                modifier = Modifier.testTag("kf_clear_button")
++            ) { Text("Clear") }
++        }
++
++        if (resolvedTarget == KeyframeTargetKind.Clip) {
++            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                listOf("Pop in", "Slide in", "Spin in", "Slow zoom").forEachIndexed { idx, name ->
++                    AssistChip(
++                        onClick = { vm.applyKfPreset(idx); onSelIndex(0); seekToFrac(0f) },
++                        label = { Text(name) },
++                        modifier = Modifier.testTag("kf_preset_$idx")
++                    )
++                }
++            }
++        }
++    }
++
++    // Exact Timestamp Entry Dialog
++    if (showTimestampDialog && selectedKf != null) {
++        TimestampEditDialog(
++            initialMs = KeyframeGraphEngine.fracToTimestampMs(selectedKf.t, durationMs),
++            durationMs = durationMs,
++            onDismiss = { showTimestampDialog = false },
++            onConfirmMs = { targetMs ->
++                val newFrac = KeyframeGraphEngine.timestampMsToFrac(targetMs, durationMs)
++                val tracked = updateTracked(safeSel) { it.copy(t = newFrac) }
++                onSelIndex(tracked)
++                seekToFrac(newFrac)
++                showTimestampDialog = false
++            }
++        )
++    }
++}
++
++@Composable
++private fun KeyframeValueGraphCanvas(
++    keyframes: List<Keyframe>,
++    selectedIndex: Int,
++    activeProperty: KeyframeProperty,
++    playheadFrac: Float,
++    durationMs: Long,
++    showGhostCurves: Boolean,
++    accentColor: Color,
++    onSelectAndSeek: (Int) -> Unit,
++    onDragKeyframe: (Int, Float, Float) -> Int,
++    onScrubPlayhead: (Float) -> Unit,
++    onDoubleTapAdd: (Float, Float) -> Unit
++) {
++    val colors = LocalStudioColors.current
++    val currentKfs by rememberUpdatedState(keyframes)
++    val currentProp by rememberUpdatedState(activeProperty)
++    val currentOnDrag by rememberUpdatedState(onDragKeyframe)
++    val currentOnScrub by rememberUpdatedState(onScrubPlayhead)
++    val currentOnSelect by rememberUpdatedState(onSelectAndSeek)
++    val currentOnDoubleTap by rememberUpdatedState(onDoubleTapAdd)
++
++    var draggedIdx by remember { mutableIntStateOf(-1) }
++
++    Column(
++        modifier = Modifier
++            .fillMaxWidth()
++            .clip(RoundedCornerShape(12.dp))
++            .background(colors.stage)
++            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
++            .padding(8.dp)
++            .testTag("kf_graph_canvas_card")
++    ) {
++        Row(
++            Modifier.fillMaxWidth().padding(bottom = 4.dp),
++            horizontalArrangement = Arrangement.SpaceBetween,
++            verticalAlignment = Alignment.CenterVertically
++        ) {
++            Text(
++                "${activeProperty.label} (${activeProperty.format(activeProperty.maxValue)})",
++                style = MaterialTheme.typography.labelSmall,
++                color = accentColor
++            )
++            Text(
++                "Drag ◆ · Double-tap to add",
++                style = MaterialTheme.typography.labelSmall,
++                color = colors.textSecondary
++            )
++        }
++
++        Box(
++            modifier = Modifier
++                .fillMaxWidth()
++                .height(176.dp)
++                .clip(RoundedCornerShape(8.dp))
++                .background(colors.bg.copy(alpha = 0.65f))
++                .pointerInput(activeProperty) {
++                    detectTapGestures(
++                        onTap = { pos ->
++                            val padX = 16.dp.toPx()
++                            val padY = 14.dp.toPx()
++                            val plotW = (size.width - padX * 2f).coerceAtLeast(1f)
++                            val plotH = (size.height - padY * 2f).coerceAtLeast(1f)
++                            val hitR = 26.dp.toPx()
++                            val hit = currentKfs.indexOfFirst { kf ->
++                                val nx = padX + kf.t.coerceIn(0f, 1f) * plotW
++                                val ny = padY + (1f - currentProp.toNormalized(currentProp.read(kf))) * plotH
++                                hypot(pos.x - nx, pos.y - ny) <= hitR
++                            }
++                            if (hit >= 0) {
++                                currentOnSelect(hit)
++                            } else {
++                                val frac = ((pos.x - padX) / plotW).coerceIn(0f, 1f)
++                                currentOnScrub(frac)
++                            }
++                        },
++                        onDoubleTap = { pos ->
++                            val padX = 16.dp.toPx()
++                            val padY = 14.dp.toPx()
++                            val plotW = (size.width - padX * 2f).coerceAtLeast(1f)
++                            val plotH = (size.height - padY * 2f).coerceAtLeast(1f)
++                            val frac = ((pos.x - padX) / plotW).coerceIn(0f, 1f)
++                            val normY = (1f - ((pos.y - padY) / plotH)).coerceIn(0f, 1f)
++                            currentOnDoubleTap(frac, currentProp.fromNormalized(normY))
++                        }
++                    )
++                }
++                .pointerInput(activeProperty) {
++                    detectDragGestures(
++                        onDragStart = { start ->
++                            val padX = 16.dp.toPx()
++                            val padY = 14.dp.toPx()
++                            val plotW = (size.width - padX * 2f).coerceAtLeast(1f)
++                            val plotH = (size.height - padY * 2f).coerceAtLeast(1f)
++                            val hitR = 30.dp.toPx()
++                            var best = -1
++                            var bestD = hitR
++                            currentKfs.forEachIndexed { idx, kf ->
++                                val nx = padX + kf.t.coerceIn(0f, 1f) * plotW
++                                val ny = padY + (1f - currentProp.toNormalized(currentProp.read(kf))) * plotH
++                                val d = hypot(start.x - nx, start.y - ny)
++                                if (d < bestD) {
++                                    bestD = d
++                                    best = idx
++                                }
++                            }
++                            draggedIdx = best
++                            if (best >= 0) {
++                                currentOnSelect(best)
++                            } else {
++                                currentOnScrub(((start.x - padX) / plotW).coerceIn(0f, 1f))
++                            }
++                        },
++                        onDragEnd = { draggedIdx = -1 },
++                        onDragCancel = { draggedIdx = -1 },
++                        onDrag = { change, _ ->
++                            change.consume()
++                            val padX = 16.dp.toPx()
++                            val padY = 14.dp.toPx()
++                            val plotW = (size.width - padX * 2f).coerceAtLeast(1f)
++                            val plotH = (size.height - padY * 2f).coerceAtLeast(1f)
++                            val frac = ((change.position.x - padX) / plotW).coerceIn(0f, 1f)
++                            if (draggedIdx >= 0) {
++                                val normY = (1f - ((change.position.y - padY) / plotH)).coerceIn(0f, 1f)
++                                draggedIdx = currentOnDrag(draggedIdx, frac, currentProp.fromNormalized(normY))
++                            } else {
++                                currentOnScrub(frac)
++                            }
++                        }
++                    )
++                }
++                .testTag("kf_graph_canvas")
++        ) {
++            Canvas(Modifier.fillMaxSize()) {
++                val padX = 16.dp.toPx()
++                val padY = 14.dp.toPx()
++                val plotW = (size.width - padX * 2f).coerceAtLeast(1f)
++                val plotH = (size.height - padY * 2f).coerceAtLeast(1f)
++
++                fun toX(t: Float) = padX + t.coerceIn(0f, 1f) * plotW
++                fun toY(prop: KeyframeProperty, v: Float) = padY + (1f - prop.toNormalized(v)) * plotH
++
++                // Calibrated gridlines (4 horizontal + 4 vertical divisions)
++                for (i in 0..4) {
++                    val y = padY + plotH * (i / 4f)
++                    drawLine(colors.border.copy(alpha = 0.55f), Offset(padX, y), Offset(padX + plotW, y), 1f)
++                    val x = padX + plotW * (i / 4f)
++                    drawLine(colors.border.copy(alpha = 0.45f), Offset(x, padY), Offset(x, padY + plotH), 1f)
++                }
++
++                // Default baseline dashed line
++                val defY = toY(activeProperty, activeProperty.defaultValue)
++                drawLine(
++                    color = colors.textSecondary.copy(alpha = 0.45f),
++                    start = Offset(padX, defY),
++                    end = Offset(padX + plotW, defY),
++                    strokeWidth = 1.4f,
++                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
++                )
++
++                // Optional subtle ghost curves for other animated properties
++                if (showGhostCurves && keyframes.size >= 2) {
++                    KeyframeProperty.values().filter { it != activeProperty }.forEach { ghostProp ->
++                        val gSamples = KeyframeGraphEngine.sampleCurve(keyframes, ghostProp, sampleCount = 48)
++                        val gPath = Path()
++                        gSamples.forEachIndexed { idx, (t, v) ->
++                            val px = toX(t); val py = toY(ghostProp, v)
++                            if (idx == 0) gPath.moveTo(px, py) else gPath.lineTo(px, py)
++                        }
++                        drawPath(
++                            path = gPath,
++                            color = propertyAccentColor(ghostProp, colors).copy(alpha = 0.22f),
++                            style = Stroke(width = 1.6f, cap = StrokeCap.Round)
++                        )
++                    }
++                }
++
++                // Active property curve + translucent fill
++                val samples = KeyframeGraphEngine.sampleCurve(keyframes, activeProperty, sampleCount = 96)
++                if (samples.size >= 2) {
++                    val curvePath = Path()
++                    val fillPath = Path()
++                    samples.forEachIndexed { idx, (t, v) ->
++                        val px = toX(t); val py = toY(activeProperty, v)
++                        if (idx == 0) {
++                            curvePath.moveTo(px, py)
++                            fillPath.moveTo(px, padY + plotH)
++                            fillPath.lineTo(px, py)
++                        } else {
++                            curvePath.lineTo(px, py)
++                            fillPath.lineTo(px, py)
++                        }
++                    }
++                    fillPath.lineTo(toX(samples.last().first), padY + plotH)
++                    fillPath.close()
++                    drawPath(
++                        path = fillPath,
++                        brush = Brush.verticalGradient(
++                            colors = listOf(accentColor.copy(alpha = 0.24f), Color.Transparent),
++                            startY = padY,
++                            endY = padY + plotH
++                        )
++                    )
++                    drawPath(
++                        path = curvePath,
++                        color = accentColor,
++                        style = Stroke(width = 3.2f, cap = StrokeCap.Round)
++                    )
++                }
++
++                // Vertical playhead line + top indicator cap
++                val phX = toX(playheadFrac)
++                drawLine(colors.tallyAccent, Offset(phX, 2f), Offset(phX, size.height - 2f), strokeWidth = 2.2f)
++                drawCircle(colors.tallyAccent, radius = 4.5.dp.toPx(), center = Offset(phX, padY * 0.55f))
++
++                // Diamond keyframe nodes
++                keyframes.forEachIndexed { idx, kf ->
++                    val cx = toX(kf.t)
++                    val cy = toY(activeProperty, activeProperty.read(kf))
++                    val isSel = idx == selectedIndex
++                    val r = (if (isSel) 8.5.dp else 6.5.dp).toPx()
++                    if (isSel) {
++                        drawCircle(accentColor.copy(alpha = 0.28f), radius = r * 1.9f, center = Offset(cx, cy))
++                    }
++                    val diamond = Path().apply {
++                        moveTo(cx, cy - r)
++                        lineTo(cx + r, cy)
++                        lineTo(cx, cy + r)
++                        lineTo(cx - r, cy)
++                        close()
++                    }
++                    drawPath(diamond, color = if (isSel) Color.White else accentColor)
++                    drawPath(diamond, color = if (isSel) accentColor else colors.stage, style = Stroke(width = 2.2f))
++                }
++            }
++        }
++
++        // Bottom time & value min axis labels
++        Row(
++            Modifier.fillMaxWidth().padding(top = 4.dp),
++            horizontalArrangement = Arrangement.SpaceBetween
++        ) {
++            Text(activeProperty.format(activeProperty.minValue), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
++            Text(KeyframeGraphEngine.formatTimestampShort(0L), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
++            Text(KeyframeGraphEngine.formatTimestampShort(durationMs / 2L), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
++            Text(KeyframeGraphEngine.formatTimestampShort(durationMs), style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
++        }
++    }
++}
++
++@Composable
++private fun InteractiveBezierHandleEditor(
++    cx1: Float,
++    cy1: Float,
++    cx2: Float,
++    cy2: Float,
++    accentColor: Color,
++    onUpdateHandles: (Float, Float, Float, Float) -> Unit
++) {
++    val colors = LocalStudioColors.current
++    val curX1 by rememberUpdatedState(cx1)
++    val curY1 by rememberUpdatedState(cy1)
++    val curX2 by rememberUpdatedState(cx2)
++    val curY2 by rememberUpdatedState(cy2)
++    val curUpdate by rememberUpdatedState(onUpdateHandles)
++    var activeHandle by remember { mutableIntStateOf(0) } // 1 = P1, 2 = P2
++
++    Column(
++        modifier = Modifier
++            .fillMaxWidth()
++            .clip(RoundedCornerShape(10.dp))
++            .background(colors.stage)
++            .border(0.8.dp, colors.border, RoundedCornerShape(10.dp))
++            .padding(8.dp),
++        verticalArrangement = Arrangement.spacedBy(6.dp)
++    ) {
++        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
++            Text("Cubic Bézier Handles", style = MaterialTheme.typography.labelMedium, color = colors.textPrimary)
++            Text(
++                String.format(Locale.US, "(%.2f, %.2f) · (%.2f, %.2f)", cx1, cy1, cx2, cy2),
++                style = MaterialTheme.typography.labelSmall,
++                color = colors.keyframeAccent
++            )
++        }
++        Box(
++            modifier = Modifier
++                .fillMaxWidth()
++                .height(132.dp)
++                .clip(RoundedCornerShape(8.dp))
++                .background(colors.bg)
++                .pointerInput(Unit) {
++                    detectDragGestures(
++                        onDragStart = { start ->
++                            val pad = 20.dp.toPx()
++                            val w = (size.width - pad * 2f).coerceAtLeast(1f)
++                            val h = (size.height - pad * 2f).coerceAtLeast(1f)
++                            val p1 = Offset(pad + curX1 * w, pad + (1f - curY1.coerceIn(-0.4f, 1.4f)) * h)
++                            val p2 = Offset(pad + curX2 * w, pad + (1f - curY2.coerceIn(-0.4f, 1.4f)) * h)
++                            val d1 = hypot(start.x - p1.x, start.y - p1.y)
++                            val d2 = hypot(start.x - p2.x, start.y - p2.y)
++                            activeHandle = if (d1 <= d2) 1 else 2
++                        },
++                        onDragEnd = { activeHandle = 0 },
++                        onDragCancel = { activeHandle = 0 },
++                        onDrag = { change, _ ->
++                            change.consume()
++                            val pad = 20.dp.toPx()
++                            val w = (size.width - pad * 2f).coerceAtLeast(1f)
++                            val h = (size.height - pad * 2f).coerceAtLeast(1f)
++                            val nx = ((change.position.x - pad) / w).coerceIn(0f, 1f)
++                            val ny = (1f - ((change.position.y - pad) / h)).coerceIn(-0.5f, 1.5f)
++                            if (activeHandle == 1) curUpdate(nx, ny, curX2, curY2)
++                            else if (activeHandle == 2) curUpdate(curX1, curY1, nx, ny)
++                        }
++                    )
++                }
++                .testTag("kf_bezier_pad")
++        ) {
++            Canvas(Modifier.fillMaxSize()) {
++                val pad = 20.dp.toPx()
++                val w = (size.width - pad * 2f).coerceAtLeast(1f)
++                val h = (size.height - pad * 2f).coerceAtLeast(1f)
++                fun pt(x: Float, y: Float) = Offset(pad + x * w, pad + (1f - y) * h)
++
++                val p0 = pt(0f, 0f)
++                val p3 = pt(1f, 1f)
++                val p1 = pt(cx1, cy1)
++                val p2 = pt(cx2, cy2)
++
++                // Bounding box + diagonal linear guide
++                drawRect(colors.border, topLeft = Offset(pad, pad), size = androidx.compose.ui.geometry.Size(w, h), style = Stroke(1f))
++                drawLine(colors.border.copy(alpha = 0.7f), p0, p3, 1.2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
++
++                // Tangent handle arms
++                drawLine(colors.tallyAccent.copy(alpha = 0.85f), p0, p1, 2f)
++                drawLine(colors.keyframeAccent.copy(alpha = 0.85f), p3, p2, 2f)
++
++                // Sampled cubic Bézier curve
++                val samples = KeyframeGraphEngine.sampleSegmentEasing(Ease.Bezier, cx1, cy1, cx2, cy2, steps = 48)
++                val path = Path()
++                samples.forEachIndexed { idx, (u, v) ->
++                    val o = pt(u, v)
++                    if (idx == 0) path.moveTo(o.x, o.y) else path.lineTo(o.x, o.y)
++                }
++                drawPath(path, color = accentColor, style = Stroke(width = 3.2f, cap = StrokeCap.Round))
++
++                // Draggable P1 and P2 handles
++                drawCircle(colors.tallyAccent, radius = 8.dp.toPx(), center = p1)
++                drawCircle(Color.White, radius = 3.dp.toPx(), center = p1)
++                drawCircle(colors.keyframeAccent, radius = 8.dp.toPx(), center = p2)
++                drawCircle(Color.White, radius = 3.dp.toPx(), center = p2)
++            }
++        }
++        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++            BEZIER_CURVE_PRESETS.forEach { preset ->
++                AssistChip(
++                    onClick = { onUpdateHandles(preset.cx1, preset.cy1, preset.cx2, preset.cy2) },
++                    label = { Text(preset.label) },
++                    modifier = Modifier.testTag("kf_bezier_preset_${preset.id}")
++                )
++            }
++        }
++    }
++}
++
++@Composable
++private fun TimestampEditDialog(
++    initialMs: Long,
++    durationMs: Long,
++    onDismiss: () -> Unit,
++    onConfirmMs: (Long) -> Unit
++) {
++    val colors = LocalStudioColors.current
++    var text by remember(initialMs) { mutableStateOf(KeyframeGraphEngine.formatTimestampPrecise(initialMs)) }
++    val parsed = KeyframeGraphEngine.parseTimestampMs(text)
++    val clamped = parsed?.coerceIn(0L, durationMs)
++
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text(stringResource(R.string.kf_timestamp_dialog_title)) },
++        text = {
++            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text(
++                    "Enter timestamp as MM:SS.mmm, seconds (e.g. 1.25s), or ms (e.g. 1250ms). Range: 00:00.000 – ${KeyframeGraphEngine.formatTimestampPrecise(durationMs)}",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = colors.textSecondary
++                )
++                OutlinedTextField(
++                    value = text,
++                    onValueChange = { text = it },
++                    singleLine = true,
++                    label = { Text("Timestamp") },
++                    isError = parsed == null,
++                    modifier = Modifier.fillMaxWidth().testTag("kf_timestamp_input")
++                )
++            }
++        },
++        confirmButton = {
++            TextButton(
++                onClick = { clamped?.let(onConfirmMs) },
++                enabled = clamped != null,
++                modifier = Modifier.testTag("kf_timestamp_confirm")
++            ) { Text("Apply") }
++        },
++        dismissButton = {
++            TextButton(onClick = onDismiss) { Text("Cancel") }
++        }
++    )
++}
++
++private fun propertyAccentColor(prop: KeyframeProperty, colors: StudioColors): Color = when (prop) {
++    KeyframeProperty.PosX -> colors.tallyAccent
++    KeyframeProperty.PosY -> colors.audioTrack
++    KeyframeProperty.Scale -> colors.keyframeAccent
++    KeyframeProperty.Rotation -> colors.pipTrack
++    KeyframeProperty.Opacity -> colors.textTrack
++}

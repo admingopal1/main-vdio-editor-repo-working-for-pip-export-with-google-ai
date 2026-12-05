@@ -72,6 +72,7 @@ import com.app.videoeditor.CaptionBitmapFactory
 import com.app.videoeditor.Clip
 import com.app.videoeditor.EditorViewModel
 import com.app.videoeditor.Filter
+import com.app.videoeditor.KeyframeGraphEngine
 import com.app.videoeditor.PhotoParityRenderer
 import com.app.videoeditor.PipClip
 import com.app.videoeditor.PlaybackSyncEngine
@@ -79,7 +80,6 @@ import com.app.videoeditor.TextLayer
 import com.app.videoeditor.TransitionType
 import com.app.videoeditor.evaluateCaptionState
 import com.app.videoeditor.fmt
-import com.app.videoeditor.interpKeyframes
 import com.app.videoeditor.renderStyledPipBitmap
 import com.app.videoeditor.ui.theme.LocalStudioColors
 import kotlinx.coroutines.Dispatchers
@@ -530,13 +530,16 @@ private fun PipPreviewTile(
 ) {
     val colors = LocalStudioColors.current
     val density = LocalDensity.current
-    val frac = if (pip.outputMs > 0L) ((timelineMs - pip.offsetMs).toFloat() / pip.outputMs).coerceIn(0f, 1f) else 0f
-    val kf = if (pip.keyframes.isNotEmpty()) interpKeyframes(pip.keyframes, frac) else null
-    val normX = (pip.x + (kf?.x ?: 0f)).coerceIn(-1f, 1f)
-    val normY = (pip.y + (kf?.y ?: 0f)).coerceIn(-1f, 1f)
-    val scale = (pip.scale * (kf?.scale ?: 1f)).coerceIn(0.12f, 1.4f)
-    val rot = pip.rotation + (kf?.rotation ?: 0f)
-    val opacity = (pip.opacity * (kf?.opacity ?: 1f)).coerceIn(0f, 1f)
+    val eval = KeyframeGraphEngine.evaluatePipTransform(
+        pip = pip,
+        timelineMs = timelineMs,
+        allowSelectedPreviewWhenOutsideWindow = isSelected
+    )
+    val normX = eval.x
+    val normY = eval.y
+    val scale = eval.scale
+    val rot = eval.rotation
+    val opacity = eval.opacity
 
     val pipAspect = (pip.width.toFloat() / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 2.5f)
     val pipWPx = canvasWPx * scale

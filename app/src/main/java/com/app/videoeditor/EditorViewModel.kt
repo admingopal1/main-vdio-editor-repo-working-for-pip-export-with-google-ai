@@ -1427,27 +1427,67 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun addPipKeyframe(id: Long, frac: Float) {
-        val p = pipClips.firstOrNull { it.id == id } ?: return
-        val t = frac.coerceIn(0f, 1f)
-        val base = interpKeyframes(p.keyframes, t).copy(t = t)
-        updatePip(id) { pc ->
-            pc.copy(keyframes = (pc.keyframes.filter { abs(it.t - t) > 0.01f } + base).sortedBy { it.t })
-        }
+        upsertPipKeyframe(id, frac)
+    }
+
+    fun upsertPipKeyframe(id: Long, frac: Float): Int {
+        val p = pipClips.firstOrNull { it.id == id } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(p.keyframes, frac)
+        updatePip(id) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun updatePipKeyframe(id: Long, index: Int, f: (Keyframe) -> Keyframe) {
-        updatePip(id) { pc ->
-            val l = pc.keyframes.toMutableList()
-            if (index in l.indices) l[index] = f(l[index])
-            pc.copy(keyframes = l.sortedBy { it.t })
-        }
+        updatePipKeyframeTracked(id, index, f)
+    }
+
+    fun updatePipKeyframeTracked(id: Long, index: Int, f: (Keyframe) -> Keyframe): Int {
+        val p = pipClips.firstOrNull { it.id == id } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(p.keyframes, index, f)
+        updatePip(id) { it.copy(keyframes = nextList) }
+        return nextIdx
+    }
+
+    fun duplicatePipKeyframe(id: Long, index: Int): Int {
+        val p = pipClips.firstOrNull { it.id == id } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(p.keyframes, index)
+        updatePip(id) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun deletePipKeyframe(id: Long, index: Int) {
+        deletePipKeyframeTracked(id, index)
+    }
+
+    fun deletePipKeyframeTracked(id: Long, index: Int): Int {
+        val p = pipClips.firstOrNull { it.id == id } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(p.keyframes, index)
         record(true)
-        pipClips = pipClips.map { pc ->
-            if (pc.id == id) pc.copy(keyframes = pc.keyframes.filterIndexed { i, _ -> i != index }) else pc
-        }
+        pipClips = pipClips.map { pc -> if (pc.id == id) pc.copy(keyframes = nextList) else pc }
+        return nextIdx
+    }
+
+    fun reversePipKeyframes(id: Long) {
+        val p = pipClips.firstOrNull { it.id == id } ?: return
+        if (p.keyframes.size < 2) return
+        updatePip(id) { it.copy(keyframes = KeyframeGraphEngine.reverseList(it.keyframes)) }
+        toast("Reversed PiP keyframes")
+    }
+
+    fun clearPipKeyframes(id: Long) {
+        updatePip(id) { it.copy(keyframes = emptyList()) }
+    }
+
+    fun copyPipKeyframes(id: Long) {
+        val p = pipClips.firstOrNull { it.id == id } ?: return
+        copiedKeyframes = p.keyframes
+        toast("Copied ${p.keyframes.size} keyframe(s)")
+    }
+
+    fun pastePipKeyframes(id: Long) {
+        if (copiedKeyframes.isEmpty()) return
+        updatePip(id) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
+        toast("Pasted ${copiedKeyframes.size} keyframe(s)")
     }
 
     fun splitPipAtPlayhead() {
@@ -2023,25 +2063,37 @@ class EditorViewModel @JvmOverloads constructor(
 
     // ---------- keyframes, transitions, speed ramps ----------
     fun addKeyframe(frac: Float) {
-        val c = selected ?: return
-        val t = if (c.isImage) minOf(1f, (c.keyframes.maxOfOrNull { it.t }?.plus(0.25f)) ?: 0f) else frac.coerceIn(0f, 1f)
-        val base = interpKeyframes(c.keyframes.sortedBy { it.t }, t).copy(t = t)
-        update(c.id) { cl -> cl.copy(keyframes = (cl.keyframes.filter { abs(it.t - t) > 0.01f } + base).sortedBy { it.t }) }
+        upsertClipKeyframe(frac)
+    }
+
+    fun upsertClipKeyframe(frac: Float): Int {
+        val c = selected ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(c.keyframes, frac)
+        update(c.id) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun updateKeyframe(index: Int, f: (Keyframe) -> Keyframe) {
-        val c = selected ?: return
-        update(c.id) { cl ->
-            val l = cl.keyframes.toMutableList()
-            if (index in l.indices) l[index] = f(l[index])
-            cl.copy(keyframes = l.sortedBy { it.t })
-        }
+        updateClipKeyframeTracked(index, f)
+    }
+
+    fun updateClipKeyframeTracked(index: Int, f: (Keyframe) -> Keyframe): Int {
+        val c = selected ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(c.keyframes, index, f)
+        update(c.id) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun deleteKeyframe(index: Int) {
-        val c = selected ?: return
+        deleteClipKeyframeTracked(index)
+    }
+
+    fun deleteClipKeyframeTracked(index: Int): Int {
+        val c = selected ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(c.keyframes, index)
         record(true)
-        clips = clips.map { cl -> if (cl.id == c.id) cl.copy(keyframes = cl.keyframes.filterIndexed { i, _ -> i != index }) else cl }
+        clips = clips.map { cl -> if (cl.id == c.id) cl.copy(keyframes = nextList) else cl }
+        return nextIdx
     }
 
     fun clearKeyframes() {
@@ -2050,19 +2102,21 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun duplicateKeyframe(index: Int) {
-        val c = selected ?: return
-        val k = c.keyframes.getOrNull(index) ?: return
-        val newT = (k.t + 0.1f).coerceIn(0f, 1f)
-        update(c.id) { cl ->
-            cl.copy(keyframes = (cl.keyframes + k.copy(t = newT)).sortedBy { it.t })
-        }
+        duplicateClipKeyframeTracked(index)
+    }
+
+    fun duplicateClipKeyframeTracked(index: Int): Int {
+        val c = selected ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(c.keyframes, index)
+        update(c.id) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun reverseKeyframes() {
         val c = selected ?: return
         if (c.keyframes.size < 2) return
         update(c.id) { cl ->
-            cl.copy(keyframes = cl.keyframes.map { it.copy(t = (1f - it.t).coerceIn(0f, 1f)) }.sortedBy { it.t })
+            cl.copy(keyframes = KeyframeGraphEngine.reverseList(cl.keyframes))
         }
         toast("Reversed keyframes")
     }
@@ -2076,19 +2130,53 @@ class EditorViewModel @JvmOverloads constructor(
     fun pasteClipKeyframes() {
         val c = selected ?: return
         if (copiedKeyframes.isEmpty()) return
-        update(c.id) { it.copy(keyframes = copiedKeyframes) }
+        update(c.id) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
         toast("Pasted ${copiedKeyframes.size} keyframe(s)")
     }
 
     fun applyKfPreset(kind: Int) {
         val c = selected ?: return
         val kfs = when (kind) {
-            0 -> listOf(Keyframe(0f, scale = 0.3f, opacity = 0f), Keyframe(0.18f, scale = 1.12f), Keyframe(0.3f))
-            1 -> listOf(Keyframe(0f, x = -1.3f), Keyframe(0.2f))
-            2 -> listOf(Keyframe(0f, scale = 0.2f, rotation = -90f, opacity = 0f), Keyframe(0.25f))
-            else -> listOf(Keyframe(0f), Keyframe(1f, scale = 1.3f))
+            0 -> listOf(Keyframe(0f, scale = 0.3f, opacity = 0f, ease = Ease.EaseOut), Keyframe(0.18f, scale = 1.12f, ease = Ease.Smooth), Keyframe(0.3f))
+            1 -> listOf(Keyframe(0f, x = -1.3f, ease = Ease.EaseOut), Keyframe(0.2f))
+            2 -> listOf(Keyframe(0f, scale = 0.2f, rotation = -90f, opacity = 0f, ease = Ease.EaseOut), Keyframe(0.25f))
+            else -> listOf(Keyframe(0f, ease = Ease.Linear), Keyframe(1f, scale = 1.3f))
         }
         update(c.id) { it.copy(keyframes = kfs) }
+    }
+
+    /** Seeks playhead precisely to normalized fraction [frac] of a clip (works for both video and photo clips). */
+    fun seekToClipFrac(clip: Clip, frac: Float) {
+        val dur = if (clip.isImage) clip.outputMs else clip.trimmedMs
+        val targetMs = KeyframeGraphEngine.fracToTimestampMs(frac, dur)
+        scrubTo(clip, targetMs)
+    }
+
+    /** Seeks project playhead precisely to normalized fraction [frac] of a PiP track's active window. */
+    fun seekToPipFrac(pip: PipClip, frac: Float) {
+        val timelineMs = pip.offsetMs + KeyframeGraphEngine.fracToTimestampMs(frac, pip.outputMs)
+        val resolved = PlaybackSyncEngine.resolveTimelineCursor(clips, timelineMs)
+        if (resolved != null) {
+            val targetClip = resolved.clip
+            val localMs = if (targetClip.isImage) {
+                resolved.localOutputMs
+            } else {
+                (resolved.localOutputMs * targetClip.speed).toLong().coerceIn(0L, targetClip.trimmedMs)
+            }
+            scrubTo(targetClip, localMs)
+        } else {
+            playbackClock.update(playbackClock.positionMs, timelineMs, playing = false)
+            syncPipPlayback(timelineMs, mainIsPlaying = false)
+            syncAudioPreview(timelineMs, mainIsPlaying = false)
+        }
+    }
+
+    /** Seeks playhead precisely to normalized fraction [frac] within a caption layer's active window. */
+    fun seekToCaptionFrac(clip: Clip, layer: TextLayer, frac: Float) {
+        val start = layer.startFrac.coerceIn(0f, 1f)
+        val end = layer.endFrac.coerceIn(start + 0.001f, 1f)
+        val clipFrac = (start + (end - start) * frac.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+        seekToClipFrac(clip, clipFrac)
     }
 
     fun setTransition(type: TransitionType, ms: Long) {
@@ -2189,27 +2277,72 @@ class EditorViewModel @JvmOverloads constructor(
     }
 
     fun addTextKeyframe(layerId: Long, frac: Float) {
-        val c = selected ?: return
-        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
-        val t = frac.coerceIn(0f, 1f)
-        val base = interpKeyframes(layer.keyframes, t).copy(t = t)
-        updateLayer(layerId) { l ->
-            l.copy(keyframes = (l.keyframes.filter { abs(it.t - t) > 0.02f } + base).sortedBy { it.t })
-        }
+        upsertTextKeyframe(layerId, frac)
+    }
+
+    fun upsertTextKeyframe(layerId: Long, frac: Float): Int {
+        val c = selected ?: return 0
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.upsertAt(layer.keyframes, frac)
+        updateLayer(layerId) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun updateTextKeyframe(layerId: Long, index: Int, f: (Keyframe) -> Keyframe) {
-        updateLayer(layerId) { l ->
-            val list = l.keyframes.toMutableList()
-            if (index in list.indices) list[index] = f(list[index])
-            l.copy(keyframes = list.sortedBy { it.t })
-        }
+        updateTextKeyframeTracked(layerId, index, f)
+    }
+
+    fun updateTextKeyframeTracked(layerId: Long, index: Int, f: (Keyframe) -> Keyframe): Int {
+        val c = selected ?: return 0
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.updateAt(layer.keyframes, index, f)
+        updateLayer(layerId) { it.copy(keyframes = nextList) }
+        return nextIdx
+    }
+
+    fun duplicateTextKeyframe(layerId: Long, index: Int): Int {
+        val c = selected ?: return 0
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.duplicateAt(layer.keyframes, index)
+        updateLayer(layerId) { it.copy(keyframes = nextList) }
+        return nextIdx
     }
 
     fun deleteTextKeyframe(layerId: Long, index: Int) {
-        updateLayer(layerId) { l ->
-            l.copy(keyframes = l.keyframes.filterIndexed { i, _ -> i != index })
-        }
+        deleteTextKeyframeTracked(layerId, index)
+    }
+
+    fun deleteTextKeyframeTracked(layerId: Long, index: Int): Int {
+        val c = selected ?: return 0
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return 0
+        val (nextList, nextIdx) = KeyframeGraphEngine.deleteAt(layer.keyframes, index)
+        updateLayer(layerId) { it.copy(keyframes = nextList) }
+        return nextIdx
+    }
+
+    fun reverseTextKeyframes(layerId: Long) {
+        val c = selected ?: return
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
+        if (layer.keyframes.size < 2) return
+        updateLayer(layerId) { it.copy(keyframes = KeyframeGraphEngine.reverseList(it.keyframes)) }
+        toast("Reversed text keyframes")
+    }
+
+    fun clearTextKeyframes(layerId: Long) {
+        updateLayer(layerId) { it.copy(keyframes = emptyList()) }
+    }
+
+    fun copyTextKeyframes(layerId: Long) {
+        val c = selected ?: return
+        val layer = c.layers.firstOrNull { it.id == layerId } ?: return
+        copiedKeyframes = layer.keyframes
+        toast("Copied ${layer.keyframes.size} keyframe(s)")
+    }
+
+    fun pasteTextKeyframes(layerId: Long) {
+        if (copiedKeyframes.isEmpty()) return
+        updateLayer(layerId) { it.copy(keyframes = copiedKeyframes.sortedBy { k -> k.t }) }
+        toast("Pasted ${copiedKeyframes.size} keyframe(s)")
     }
 
     fun deleteLayer(layerId: Long) {
@@ -2247,7 +2380,12 @@ class EditorViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun applyClipSettings(c: Clip, kfFrac: Float = -1f, liveAnimate: Boolean = isPlaybackActive) {
+    private fun applyClipSettings(
+        c: Clip,
+        kfFrac: Float = -1f,
+        liveAnimate: Boolean = isPlaybackActive,
+        liveStartFrac: Float = 0f
+    ) {
         player.setPlaybackParameters(PlaybackParameters(c.speed))
         player.volume = if (c.muted) 0f else c.volume.coerceAtMost(1f)
         player.setVideoEffects(
@@ -2261,7 +2399,8 @@ class EditorViewModel @JvmOverloads constructor(
                 bypassGrading = bypassGrading,
                 canvasBackground = canvasBackground,
                 fillFrame = fill,
-                liveAnimatePreview = liveAnimate
+                liveAnimatePreview = liveAnimate,
+                liveStartFrac = liveStartFrac
             )
         )
     }
@@ -2284,7 +2423,11 @@ class EditorViewModel @JvmOverloads constructor(
             player.setMediaItem(clipItem(c))
             player.prepare()
         }
-        applyClipSettings(c, kfFrac, liveAnimate)
+        val startFrac = if (liveAnimate && kfFrac < 0f) {
+            val basePos = if (pendingSeek >= 0L) pendingSeek else player.currentPosition.coerceAtLeast(0L)
+            (basePos.toFloat() / c.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+        } else 0f
+        applyClipSettings(c, kfFrac, liveAnimate, liveStartFrac = startFrac)
         if (pendingSeek >= 0) { player.seekTo(pendingSeek); pendingSeek = -1L }
     }
 
@@ -2373,7 +2516,13 @@ class EditorViewModel @JvmOverloads constructor(
             val localSrcMs = (clampedOut * c.speed).toLong().coerceIn(0L, c.trimmedMs.coerceAtLeast(1L))
             player.setMediaItem(clipItem(c), localSrcMs)
             player.prepare()
-            applyClipSettings(c, kfFrac = -1f, liveAnimate = autoPlay)
+            val startFrac = (localSrcMs.toFloat() / c.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            applyClipSettings(
+                c,
+                kfFrac = if (autoPlay) -1f else startFrac,
+                liveAnimate = autoPlay,
+                liveStartFrac = startFrac
+            )
             if (autoPlay) player.play() else player.pause()
             playbackClock.update(localSrcMs, timelineMs, playing = autoPlay)
             syncPipPlayback(timelineMs, mainIsPlaying = autoPlay)
@@ -2484,7 +2633,8 @@ class EditorViewModel @JvmOverloads constructor(
                 if (player.playbackState == Player.STATE_ENDED) {
                     startPlaylistClipAt(0, 0L, autoPlay = true)
                 } else {
-                    applyClipSettings(cur, kfFrac = -1f, liveAnimate = true)
+                    val curFrac = (player.currentPosition.coerceAtLeast(0L).toFloat() / cur.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                    applyClipSettings(cur, kfFrac = -1f, liveAnimate = true, liveStartFrac = curFrac)
                     player.play()
                     val posNow = currentProjectCursorMs()
                     playbackClock.update(player.currentPosition.coerceAtLeast(0L), posNow, playing = true)
@@ -2502,7 +2652,8 @@ class EditorViewModel @JvmOverloads constructor(
             startPhotoPlaybackTicker(sel, before, inPlayAll = false)
         } else {
             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
-            applyClipSettings(sel, kfFrac = -1f, liveAnimate = true)
+            val curFrac = (player.currentPosition.coerceAtLeast(0L).toFloat() / sel.trimmedMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            applyClipSettings(sel, kfFrac = -1f, liveAnimate = true, liveStartFrac = curFrac)
             player.play()
             val cur = currentProjectCursorMs()
             playbackClock.update(player.currentPosition.coerceAtLeast(0L), cur, playing = true)

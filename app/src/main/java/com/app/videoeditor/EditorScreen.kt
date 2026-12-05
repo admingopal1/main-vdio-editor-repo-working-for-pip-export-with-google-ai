@@ -117,6 +117,7 @@ fun EditorScreen(vm: EditorViewModel) {
     var multiSelectMode by remember { mutableStateOf(false) }
     var pendingRelink by remember { mutableStateOf<MissingMediaRef?>(null) }
     var kfSel by remember { mutableIntStateOf(0) }
+    var kfTarget by remember { mutableStateOf(KeyframeTargetKind.Clip) }
     val clip = vm.selected
     val view = LocalView.current
 
@@ -175,7 +176,7 @@ fun EditorScreen(vm: EditorViewModel) {
     }
     LaunchedEffect(clip?.id, clip?.keyframes, isPlaying) {
         if (clip != null && clip.keyframes.isNotEmpty() && !isPlaying && !clip.isImage) {
-            snapshotFlow { vm.playbackClock.positionMs / 80L }.collect {
+            snapshotFlow { vm.playbackClock.positionMs / 33L }.collect {
                 val posMs = vm.playbackClock.positionMs
                 val frac = (posMs.toFloat() / clip.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
                 vm.applyPreview(clip, frac, liveAnimate = false)
@@ -443,7 +444,11 @@ fun EditorScreen(vm: EditorViewModel) {
                         ) {
                             ActiveToolPanel(
                                 vm = vm, tool = tool!!, clip = clip, kfSel = kfSel,
-                                onKfSel = { kfSel = it }, onPickPip = { addPipMedia() },
+                                onKfSel = { kfSel = it },
+                                kfTarget = kfTarget,
+                                onKfTarget = { kfTarget = it },
+                                onOpenKeyframeGraph = { target -> kfTarget = target; kfSel = 0; tool = Tool.Keyframes },
+                                onPickPip = { addPipMedia() },
                                 onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
                                 onRecordVoice = { recordVoice() },
                                 onImportLut = { pickLut.launch(arrayOf("*/*")) },
@@ -559,6 +564,9 @@ fun EditorScreen(vm: EditorViewModel) {
                             clip = clip,
                             kfSel = kfSel,
                             onKfSel = { kfSel = it },
+                            kfTarget = kfTarget,
+                            onKfTarget = { kfTarget = it },
+                            onOpenKeyframeGraph = { target -> kfTarget = target; kfSel = 0; tool = Tool.Keyframes },
                             onPickPip = { addPipMedia() },
                             onPickAudio = { pickAudio.launch(arrayOf("audio/*")) },
                             onRecordVoice = { recordVoice() },
@@ -683,6 +691,9 @@ private fun ActiveToolPanel(
     clip: Clip?,
     kfSel: Int,
     onKfSel: (Int) -> Unit,
+    kfTarget: KeyframeTargetKind = KeyframeTargetKind.Clip,
+    onKfTarget: (KeyframeTargetKind) -> Unit = {},
+    onOpenKeyframeGraph: (KeyframeTargetKind) -> Unit = {},
     onPickPip: () -> Unit,
     onPickAudio: () -> Unit,
     onRecordVoice: () -> Unit,
@@ -694,7 +705,7 @@ private fun ActiveToolPanel(
 ) {
     val colors = LocalStudioColors.current
     when (tool) {
-        Tool.Pip -> PipStudioPanel(vm, onPickPip)
+        Tool.Pip -> PipStudioPanel(vm, onPickPip, onOpenKeyframeGraph = { onOpenKeyframeGraph(KeyframeTargetKind.Pip) })
         Tool.Audio -> AudioStudioPanel(vm, onPickAudio, onRecordVoice)
         Tool.Canvas -> CanvasBackgroundAndExportPanel(vm)
         Tool.SmartAi -> SmartAiPanel(vm, clip)
@@ -703,7 +714,15 @@ private fun ActiveToolPanel(
             val id = c.id
             when (tool) {
                 Tool.Effects -> EffectsPanel(vm, c, onImportLut)
-                Tool.Text -> TextAndCaptionsPanel(vm, c, onDictateCaption, onImportSrt, onExportSrt, onImportFont)
+                Tool.Text -> TextAndCaptionsPanel(
+                    vm = vm,
+                    c = c,
+                    onDictateCaption = onDictateCaption,
+                    onImportSrt = onImportSrt,
+                    onExportSrt = onExportSrt,
+                    onImportFont = onImportFont,
+                    onOpenKeyframeGraph = { onOpenKeyframeGraph(KeyframeTargetKind.Caption) }
+                )
                 Tool.Speed -> {
                     Slide("Playback speed", c.speed, 0.25f..4f, String.format(Locale.US, "%.2fx", c.speed), defaultValue = 1f) { v ->
                         vm.update(id) { it.copy(speed = (v * 20).toInt() / 20f) }
@@ -790,7 +809,14 @@ private fun ActiveToolPanel(
                     }
                 }
                 Tool.Transition -> TransitionPanel(vm, c)
-                Tool.Keyframes -> KeyframePanel(vm, c, kfSel, onKfSel)
+                Tool.Keyframes -> KeyframeGraphEditor(
+                    vm = vm,
+                    clip = c,
+                    selIndex = kfSel,
+                    onSelIndex = onKfSel,
+                    targetKind = kfTarget,
+                    onTargetKindChange = onKfTarget
+                )
                 else -> {}
             }
         }
@@ -815,58 +841,6 @@ private fun TransitionPanel(vm: EditorViewModel, c: Clip) {
         Slide("Duration", activeMs.toFloat(), 150f..1500f, "$activeMs ms", defaultValue = 500f) { v ->
             vm.setTransition(c.transitionType, (v / 50f).toLong() * 50L)
         }
-    }
-}
-
-@Composable
-private fun KeyframePanel(vm: EditorViewModel, c: Clip, sel: Int, onSel: (Int) -> Unit) {
-    val pos = vm.playbackClock.positionMs
-    val frac = if (c.isImage) 0f else (pos.toFloat() / c.trimmedMs.coerceAtLeast(1)).coerceIn(0f, 1f)
-    val secs = c.outputMs / 1000f
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = { vm.addKeyframe(frac); onSel(c.keyframes.size) }) { Text("+ Keyframe") }
-        AssistChip(onClick = { vm.copyClipKeyframes() }, enabled = c.keyframes.isNotEmpty(), label = { Text("Copy KFs") })
-        AssistChip(onClick = { vm.pasteClipKeyframes(); onSel(0) }, enabled = vm.copiedKeyframes.isNotEmpty(), label = { Text("Paste KFs") })
-        AssistChip(onClick = { vm.reverseKeyframes(); onSel(0) }, enabled = c.keyframes.size >= 2, label = { Text("Reverse") })
-        OutlinedButton(onClick = { vm.clearKeyframes(); onSel(0) }, enabled = c.keyframes.isNotEmpty()) { Text("Clear") }
-    }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("Pop in", "Slide in", "Spin in", "Slow zoom").forEachIndexed { i, n ->
-            AssistChip(onClick = { vm.applyKfPreset(i); onSel(0) }, label = { Text(n) })
-        }
-    }
-    if (c.keyframes.isEmpty()) return
-    val idx = sel.coerceIn(0, c.keyframes.lastIndex)
-    val k = c.keyframes[idx]
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        c.keyframes.forEachIndexed { i, kf ->
-            FilterChip(
-                selected = i == idx,
-                onClick = { onSel(i); if (!c.isImage) vm.scrubTo(c, (kf.t * c.trimmedMs).toLong()) },
-                label = { Text(String.format(Locale.US, "%.1fs", kf.t * secs)) }
-            )
-        }
-    }
-    Slide("Time", k.t, 0f..1f, String.format(Locale.US, "%.1fs", k.t * secs), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(t = v) } }
-    Slide("Position X", k.x, -1.5f..1.5f, f2(k.x), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(x = v) } }
-    Slide("Position Y", k.y, -1.5f..1.5f, f2(k.y), defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(y = v) } }
-    Slide("Scale", k.scale, 0.1f..3f, String.format(Locale.US, "%.2fx", k.scale), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(scale = v) } }
-    Slide("Rotation", k.rotation, -180f..180f, "${k.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateKeyframe(idx) { it.copy(rotation = v) } }
-    Slide("Opacity", k.opacity, 0f..1f, "${(k.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(opacity = v) } }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Ease.values().forEach { e ->
-            FilterChip(selected = k.ease == e, onClick = { vm.updateKeyframe(idx) { it.copy(ease = e) } }, label = { Text(e.label) })
-        }
-        AssistChip(onClick = { vm.duplicateKeyframe(idx) }, label = { Text("Duplicate") })
-        OutlinedButton(onClick = { vm.deleteKeyframe(idx); onSel(0) }) { Text("Delete") }
-    }
-    if (k.ease == Ease.Bezier) {
-        Spacer(Modifier.height(6.dp))
-        BezierCurvePreview(k.cx1, k.cy1, k.cx2, k.cy2)
-        Slide("Curve P1 X", k.cx1, 0f..1f, f2(k.cx1), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx1 = v) } }
-        Slide("Curve P1 Y", k.cy1, -0.5f..1.5f, f2(k.cy1), defaultValue = 0.1f) { v -> vm.updateKeyframe(idx) { it.copy(cy1 = v) } }
-        Slide("Curve P2 X", k.cx2, 0f..1f, f2(k.cx2), defaultValue = 0.25f) { v -> vm.updateKeyframe(idx) { it.copy(cx2 = v) } }
-        Slide("Curve P2 Y", k.cy2, -0.5f..1.5f, f2(k.cy2), defaultValue = 1f) { v -> vm.updateKeyframe(idx) { it.copy(cy2 = v) } }
     }
 }
 

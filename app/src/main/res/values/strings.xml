@@ -3,4 +3,12 @@
     <string name="export_notification_title">Video Editor</string>
     <string name="export_in_progress">Exporting video…</string>
     <string name="export_complete">Your video is saved in Movies/VideoEditor</string>
+    <string name="kf_graph_title">Keyframe Graph Editor</string>
+    <string name="kf_prev">Previous keyframe</string>
+    <string name="kf_next">Next keyframe</string>
+    <string name="kf_add">Add keyframe</string>
+    <string name="kf_duplicate">Duplicate keyframe</string>
+    <string name="kf_delete">Delete keyframe</string>
+    <string name="kf_timestamp_dialog_title">Edit Keyframe Timestamp</string>
+    <string name="kf_open_graph">Open Graph Editor</string>
 </resources>

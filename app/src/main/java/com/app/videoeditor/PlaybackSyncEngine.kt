@@ -209,9 +209,9 @@ object PlaybackSyncEngine {
             Anim.None -> {}
         }
 
-        // Keyframe interpolation parity with Export.kt::kfEffects
+        // Keyframe interpolation parity with Export.kt::kfEffects via shared KeyframeGraphEngine
         if (clip.keyframes.isNotEmpty()) {
-            val kf = interpKeyframes(clip.keyframes, frac)
+            val kf = KeyframeGraphEngine.evaluate(clip.keyframes, frac)
             sx *= kf.scale
             sy *= kf.scale
             rot -= kf.rotation // OpenGL CCW -> Android View CW

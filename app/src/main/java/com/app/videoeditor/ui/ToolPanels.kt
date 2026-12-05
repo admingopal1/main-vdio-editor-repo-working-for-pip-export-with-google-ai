@@ -113,7 +113,11 @@ fun Slide(
 // PiP Studio Panel (Multi-track PiP preview + export compositing)
 // =====================================================================
 @Composable
-fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
+fun PipStudioPanel(
+    vm: EditorViewModel,
+    onPickPip: () -> Unit,
+    onOpenKeyframeGraph: () -> Unit = {}
+) {
     var kfSel by remember { mutableIntStateOf(0) }
     var pipTab by remember { mutableIntStateOf(0) }
 
@@ -271,13 +275,17 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = {
                     val nextT = if (pip.keyframes.isEmpty()) 0f else minOf(1f, pip.keyframes.maxOf { it.t } + 0.33f)
-                    vm.addPipKeyframe(pid, nextT)
-                    kfSel = pip.keyframes.size
+                    kfSel = vm.upsertPipKeyframe(pid, nextT)
                 }) { Text("+ PiP Keyframe") }
+                AssistChip(
+                    onClick = onOpenKeyframeGraph,
+                    label = { Text("Graph Editor") },
+                    modifier = Modifier.testTag("pip_open_kf_graph")
+                )
                 pip.keyframes.forEachIndexed { idx, kf ->
                     FilterChip(
                         selected = idx == kfSel.coerceIn(0, pip.keyframes.lastIndex),
-                        onClick = { kfSel = idx },
+                        onClick = { kfSel = idx; vm.seekToPipFrac(pip, kf.t) },
                         label = { Text("${(kf.t * 100).toInt()}%") }
                     )
                 }
@@ -285,18 +293,18 @@ fun PipStudioPanel(vm: EditorViewModel, onPickPip: () -> Unit) {
             if (pip.keyframes.isNotEmpty()) {
                 val idx = kfSel.coerceIn(0, pip.keyframes.lastIndex)
                 val kf = pip.keyframes[idx]
-                Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(t = v) } }
-                Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(x = v) } }
-                Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(y = v) } }
-                Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(scale = v) } }
-                Slide("KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(rotation = v) } }
-                Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updatePipKeyframe(pid, idx) { it.copy(opacity = v) } }
+                Slide("KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(t = v) } }
+                Slide("KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(x = v) } }
+                Slide("KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(y = v) } }
+                Slide("KF Scale Mult", kf.scale, 0.3f..2f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(scale = v) } }
+                Slide("KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(rotation = v) } }
+                Slide("KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(opacity = v) } }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     com.app.videoeditor.Ease.values().forEach { e ->
-                        FilterChip(selected = kf.ease == e, onClick = { vm.updatePipKeyframe(pid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                        FilterChip(selected = kf.ease == e, onClick = { kfSel = vm.updatePipKeyframeTracked(pid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
                     }
                 }
-                OutlinedButton(onClick = { vm.deletePipKeyframe(pid, idx); kfSel = 0 }) { Text("Delete PiP Keyframe") }
+                OutlinedButton(onClick = { kfSel = vm.deletePipKeyframeTracked(pid, idx) }) { Text("Delete PiP Keyframe") }
             }
         }
     }
@@ -402,7 +410,8 @@ fun TextAndCaptionsPanel(
     onDictateCaption: () -> Unit,
     onImportSrt: () -> Unit,
     onExportSrt: () -> Unit,
-    onImportFont: () -> Unit = {}
+    onImportFont: () -> Unit = {},
+    onOpenKeyframeGraph: () -> Unit = {}
 ) {
     val sel = c.layers.firstOrNull { it.id == vm.selectedLayerId }
     var textKfSel by remember { mutableIntStateOf(0) }
@@ -597,13 +606,17 @@ fun TextAndCaptionsPanel(
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 AssistChip(onClick = {
                     val nextT = if (sel.keyframes.isEmpty()) 0f else minOf(1f, sel.keyframes.maxOf { it.t } + 0.33f)
-                    vm.addTextKeyframe(lid, nextT)
-                    textKfSel = sel.keyframes.size
+                    textKfSel = vm.upsertTextKeyframe(lid, nextT)
                 }, label = { Text("+ Text KF") })
+                AssistChip(
+                    onClick = onOpenKeyframeGraph,
+                    label = { Text("Graph Editor") },
+                    modifier = Modifier.testTag("text_open_kf_graph")
+                )
                 sel.keyframes.forEachIndexed { idx, kf ->
                     FilterChip(
                         selected = idx == textKfSel.coerceIn(0, sel.keyframes.lastIndex),
-                        onClick = { textKfSel = idx },
+                        onClick = { textKfSel = idx; vm.seekToCaptionFrac(c, sel, kf.t) },
                         label = { Text("${(kf.t * 100).toInt()}%") }
                     )
                 }
@@ -611,18 +624,18 @@ fun TextAndCaptionsPanel(
             if (sel.keyframes.isNotEmpty()) {
                 val idx = textKfSel.coerceIn(0, sel.keyframes.lastIndex)
                 val kf = sel.keyframes[idx]
-                Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(t = v) } }
-                Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(x = v) } }
-                Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(y = v) } }
-                Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(scale = v) } }
-                Slide("Text KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(rotation = v) } }
-                Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> vm.updateTextKeyframe(lid, idx) { it.copy(opacity = v) } }
+                Slide("Text KF Time", kf.t, 0f..1f, "${(kf.t * 100).toInt()}%", defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(t = v) } }
+                Slide("Text KF Offset X", kf.x, -1f..1f, f2(kf.x), defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(x = v) } }
+                Slide("Text KF Offset Y", kf.y, -1f..1f, f2(kf.y), defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(y = v) } }
+                Slide("Text KF Scale", kf.scale, 0.3f..2.5f, "${f2(kf.scale)}x", defaultValue = 1f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(scale = v) } }
+                Slide("Text KF Rotation", kf.rotation, -180f..180f, "${kf.rotation.toInt()}°", defaultValue = 0f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(rotation = v) } }
+                Slide("Text KF Opacity", kf.opacity, 0f..1f, "${(kf.opacity * 100).toInt()}%", defaultValue = 1f) { v -> textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(opacity = v) } }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     com.app.videoeditor.Ease.values().forEach { e ->
-                        FilterChip(selected = kf.ease == e, onClick = { vm.updateTextKeyframe(lid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
+                        FilterChip(selected = kf.ease == e, onClick = { textKfSel = vm.updateTextKeyframeTracked(lid, idx) { it.copy(ease = e) } }, label = { Text(e.label) })
                     }
                 }
-                OutlinedButton(onClick = { vm.deleteTextKeyframe(lid, idx); textKfSel = 0 }) { Text("Delete Text KF") }
+                OutlinedButton(onClick = { textKfSel = vm.deleteTextKeyframeTracked(lid, idx) }) { Text("Delete Text KF") }
             }
         }
     }

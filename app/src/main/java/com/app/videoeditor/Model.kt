@@ -18,7 +18,7 @@ enum class Anim(val label: String) {
 }
 
 enum class Ease(val label: String) {
-    Linear("Linear"), Smooth("Smooth"), EaseIn("Ease In"), EaseOut("Ease Out"), Bezier("Bézier")
+    Linear("Linear"), Smooth("Ease In-Out"), EaseIn("Ease In"), EaseOut("Ease Out"), Bezier("Bézier")
 }
 
 enum class TransitionType(val label: String) {
